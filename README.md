@@ -19,6 +19,21 @@ Central catalog for the official Sunrise native plugins. Machine-readable metada
 | [sunrise-chunky](https://github.com/darkliro/sunrise-chunky) | world | Clean-room chunk pre-generation (Chunky-compatible) | 0.1.0 | [.smod](https://github.com/darkliro/sunrise-chunky/releases/download/v0.1.0/sunrise-chunky.smod) |
 | [sunrise-perms](https://github.com/darkliro/sunrise-perms) | permissions | Clean-room permissions, groups, inheritance & meta (LuckPerms-compatible) | 0.1.0 | [.smod](https://github.com/darkliro/sunrise-perms/releases/download/v0.1.0/sunrise-perms.smod) |
 | [sunrise-moderation](https://github.com/darkliro/sunrise-moderation) | moderation | Clean-room bans, tempbans, mutes, warns, kicks & history (LiteBans-compatible) | 0.1.0 | [.smod](https://github.com/darkliro/sunrise-moderation/releases/download/v0.1.0/sunrise-moderation.smod) |
+| [sunrise-spark](https://github.com/darkliro/sunrise-spark) | diagnostics | Clean-room TPS/MSPT profiler & chunk/entity hotspot diagnostics (spark-compatible) | 0.1.0 | [.smod](https://github.com/darkliro/sunrise-spark/releases/download/v0.1.0/sunrise-spark.smod) |
+| [sunrise-chunkloaders](https://github.com/darkliro/sunrise-chunkloaders) | world | Clean-room offline & force-loaded chunk manager with freeze/unfreeze & top visibility | 0.1.0 | [.smod](https://github.com/darkliro/sunrise-chunkloaders/releases/download/v0.1.0/sunrise-chunkloaders.smod) |
+| [sunrise-banitem](https://github.com/darkliro/sunrise-banitem) | moderation | Clean-room hot-reloadable crash-item & dupe-item guard with namespaced/wildcard rules | 0.1.0 | [.smod](https://github.com/darkliro/sunrise-banitem/releases/download/v0.1.0/sunrise-banitem.smod) |
+| [sunrise-clearlag](https://github.com/darkliro/sunrise-clearlag) | performance | Clean-room smart chunk entity/item cluster detector, protected whitelist & scheduled sweeps | 0.1.0 | [.smod](https://github.com/darkliro/sunrise-clearlag/releases/download/v0.1.0/sunrise-clearlag.smod) |
+| [sunrise-backups](https://github.com/darkliro/sunrise-backups) | operations | Clean-room scheduled world snapshot & backup orchestrator with retention & pin protection | 0.1.0 | [.smod](https://github.com/darkliro/sunrise-backups/releases/download/v0.1.0/sunrise-backups.smod) |
+
+### Modded-Server Ops Suite
+
+The last 5 plugins (`sunrise-spark`, `sunrise-chunkloaders`, `sunrise-banitem`, `sunrise-clearlag`, `sunrise-backups`) form a self-contained Modded-Server Ops Suite for running a production server: profiling, chunk management, crash-item guarding, lag cleanup and scheduled backups.
+
+Install any plugin by name with the Sunrise CLI (`v0.7.2`):
+
+```bash
+sunrise-plugin install <name>
+```
 
 ## Compatibility
 
