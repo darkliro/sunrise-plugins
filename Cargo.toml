@@ -21,4 +21,5 @@ members = [
     "sunrise-webmap",
     "sunrise-anticheat",
     "sunrise-customitems",
+    "sunrise-chunkloaders",
 ]

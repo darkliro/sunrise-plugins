@@ -1,0 +1,29 @@
+name = "Sunrise Chunkloaders"
+summary = "Owner-bound forced chunk tickets with WorldLoad resync, quota rollback, freeze/unfreeze and /cl."
+description = """
+Force-loaded chunk management for Sunrise servers backed by owner-bound chunk tickets.
+
+## Features
+
+- Persistent forced chunk loaders keyed by world and chunk coordinates
+- Owner-bound ticket acquisition with per-plugin and per-world quota enforcement and rollback
+- Automatic WorldLoad resync and WorldUnload cleanup for persisted loaders
+- Per-loader and global freeze/unfreeze that protect loaded chunks from removal
+- /cl status, list, top, add, remove, freeze, unfreeze, reload commands
+- sunrise-panel admin descriptor with loader table, quota metrics and recent actions
+- Crash-safe atomic JSON persistence with confined data paths
+
+## Requirements
+
+- Sunrise server with Plugin SDK 8.2 (API 0.2)
+"""
+authors = ["darkliro"]
+license = "PolyForm-Shield-1.0.0"
+homepage = "https://github.com/darkliro/sunrise-plugins"
+issues = "https://github.com/darkliro/sunrise-plugins/issues"
+icon = "icon.png"
+categories = ["world", "management"]
+
+[[screenshots]]
+path = "page/overview.png"
+caption = "Sunrise Chunkloaders overview"
