@@ -65,12 +65,12 @@ sunrise-plugin install <name>
 ## Compatibility
 
 - **Schema version:** 1
-- **SDK:** `v8.2.0` (`sdk: "8.2.0"`) — the 20 gameplay/social/world/moderation plugins are built against `sdk_tag: "v8.2.0"`; the 5 upgraded ops plugins and 5 P0 plugins also use `sdk_tag: "v8.2.0"`; the 13 legacy plugins remain built against `sdk_tag: "v8.1.2"`
-- **Bridge:** `v0.9.1`
+- **SDK:** `v8.2.0` (`sdk: "8.2.0"`) — all 43 catalog plugins are aligned on `sdk_tag: "v8.2.0"`
+- **Bridge:** `v0.9.3`
 - **API:** `0.2`
 - **License:** PolyForm-Shield-1.0.0
 
-For the compatibility layer that lets the Sunrise SDK run against the mod platform, see [sunrise-sdk-bridge `v0.9.1`](https://github.com/darkliro/sunrise-sdk-bridge/tree/v0.9.1).
+For the compatibility layer that lets the Sunrise SDK run against the mod platform, see [sunrise-sdk-bridge `v0.9.3`](https://github.com/darkliro/sunrise-sdk-bridge/tree/v0.9.3).
 
 ## Catalog Format
 

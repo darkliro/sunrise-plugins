@@ -1,0 +1,154 @@
+name: Release .smod
+
+on:
+  workflow_dispatch:
+    inputs:
+      plugin:
+        description: "Plugin id to build, or 'all' for every local monorepo plugin"
+        required: true
+        type: choice
+        options:
+          - sunrise-anticheat
+          - sunrise-backpacks
+          - sunrise-chestshop
+          - sunrise-chunkloaders
+          - sunrise-clans
+          - sunrise-crates
+          - sunrise-customitems
+          - sunrise-discord
+          - sunrise-friends
+          - sunrise-graves
+          - sunrise-holograms
+          - sunrise-jobs
+          - sunrise-mail
+          - sunrise-npcs
+          - sunrise-quests
+          - sunrise-rtp
+          - sunrise-sleep
+          - sunrise-skills
+          - sunrise-tickets
+          - sunrise-voting
+          - sunrise-webmap
+          - all
+      publish:
+        description: "Create or update GitHub release(s) and upload the .smod artifact(s)"
+        required: true
+        type: boolean
+        default: true
+  push:
+    tags:
+      - "sunrise-*-v*"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-smod-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    env:
+      CARGO_BUILD_JOBS: "2"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install sunrise-plugin CLI
+        run: cargo install --git https://github.com/darkliro/sunrise-sdk-bridge --branch main --locked sunrise-plugin-cli
+
+      - name: Resolve target plugin
+        id: target
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "push" ]; then
+            PLUGIN=$(python3 - "${GITHUB_REF_NAME}" <<'PY'
+          import json, sys
+          tag = sys.argv[1]
+          data = json.load(open("catalog.json", encoding="utf-8"))
+          matches = [
+              p["id"]
+              for p in data["plugins"]
+              if f"{p['id']}-v{p['version']}" == tag or tag.startswith(f"{p['id']}-v")
+          ]
+          if len(matches) != 1:
+              raise SystemExit(f"tag {tag!r} does not uniquely match a catalog plugin: {matches}")
+          print(matches[0])
+          PY
+            )
+          else
+            PLUGIN="${{ inputs.plugin }}"
+          fi
+          echo "plugin=${PLUGIN}" >> "${GITHUB_OUTPUT}"
+
+      - name: Validate catalog
+        run: python3 tools/release_catalog.py --validate
+
+      - name: Check, pack and verify .smod
+        run: |
+          set -euo pipefail
+          python3 tools/release_catalog.py \
+            --pack "${{ steps.target.outputs.plugin }}" \
+            --out-dir dist
+
+      - name: Compute SHA-256 checksums
+        run: |
+          set -euo pipefail
+          sha256sum dist/*.smod | sort | tee dist/SHA256SUMS.txt
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: sunrise-smod-${{ github.run_id }}
+          path: |
+            dist/*.smod
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Publish GitHub release(s)
+        if: github.event_name == 'push' || inputs.publish == true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_PLUGIN: ${{ steps.target.outputs.plugin }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' > /tmp/release-targets.tsv
+          import json, os, pathlib
+          data = json.load(open("catalog.json", encoding="utf-8"))
+          target = os.environ["TARGET_PLUGIN"]
+          found = False
+          for plugin in data["plugins"]:
+              pid = plugin["id"]
+              if not pathlib.Path(pid).is_dir():
+                  continue
+              if target != "all" and pid != target:
+                  continue
+              found = True
+              version = plugin["version"]
+              tag = f"{pid}-v{version}"
+              candidates = [
+                  pathlib.Path("dist") / f"{pid}-v{version}.smod",
+                  pathlib.Path("dist") / f"{pid}.smod",
+              ]
+              asset = next((str(p) for p in candidates if p.is_file()), None)
+              if asset is None:
+                  raise SystemExit(f"missing packed artifact for {pid}")
+              print(f"{pid}\t{tag}\t{asset}")
+          if not found:
+              raise SystemExit(f"no local plugin matched target {target!r}")
+          PY
+          while IFS=$'\t' read -r plugin_id tag asset; do
+            [ -n "${plugin_id}" ] || continue
+            digest=$(sha256sum "${asset}" | awk '{print $1}')
+            notes="Sunrise plugin ${plugin_id} ${tag} (.smod) built and verified with sunrise-plugin. SHA-256: ${digest}"
+            if gh release view "${tag}" >/dev/null 2>&1; then
+              gh release upload "${tag}" "${asset}" --clobber
+            else
+              gh release create "${tag}" "${asset}" --title "${plugin_id} ${tag}" --notes "${notes}"
+            fi
+            echo "published ${tag} -> ${asset} (sha256 ${digest})"
+          done < /tmp/release-targets.tsv
