@@ -5,4 +5,9 @@ members = [
     "sunrise-clans",
     "sunrise-friends",
     "sunrise-mail",
+    "sunrise-voting",
+    "sunrise-skills",
+    "sunrise-jobs",
+    "sunrise-crates",
+    "sunrise-quests",
 ]

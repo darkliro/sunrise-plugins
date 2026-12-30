@@ -116,6 +116,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "sunrise-crates"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sunrise-plugin-sdk",
+]
+
+[[package]]
 name = "sunrise-discord"
 version = "0.1.0"
 dependencies = [
@@ -127,6 +136,15 @@ dependencies = [
 
 [[package]]
 name = "sunrise-friends"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sunrise-plugin-sdk",
+]
+
+[[package]]
+name = "sunrise-jobs"
 version = "0.1.0"
 dependencies = [
  "serde",
@@ -149,6 +167,33 @@ version = "8.2.0"
 source = "git+https://github.com/darkliro/sunrise-plugin-sdk?tag=v8.2.0#502ab273b6bd09f9a992fa1461c814d712079fa9"
 dependencies = [
  "serde",
+]
+
+[[package]]
+name = "sunrise-quests"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sunrise-plugin-sdk",
+]
+
+[[package]]
+name = "sunrise-skills"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sunrise-plugin-sdk",
+]
+
+[[package]]
+name = "sunrise-voting"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sunrise-plugin-sdk",
 ]
 
 [[package]]

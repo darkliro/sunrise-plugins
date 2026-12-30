@@ -1,0 +1,23 @@
+name = "Sunrise Skills"
+summary = "RPG skills with XP curves and levels, active and passive perks, /skills and /mctop."
+description = """
+RPG skills with XP curves and levels, active and passive perks, /skills and /mctop.
+
+## Features
+
+- Six skills: Mining, Woodcutting, Combat, Archery, Herbalism and Fishing\n- Quadratic XP curves up to level 100 with level-up detection\n- Active perks unlocked at milestones and passive numeric bonuses\n- /skills, /skills top and /mctop commands\n- Admin panel snapshot JSON
+
+## Requirements
+
+- Sunrise server with Plugin SDK 8.2 (API 0.2)
+"""
+authors = ["darkliro"]
+license = "PolyForm-Shield-1.0.0"
+homepage = "https://github.com/darkliro/sunrise-plugins"
+issues = "https://github.com/darkliro/sunrise-plugins/issues"
+icon = "icon.png"
+categories = ["gameplay", "rpg"]
+
+[[screenshots]]
+path = "page/overview.png"
+caption = "Sunrise Skills overview"
