@@ -171,6 +171,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "sunrise-holograms"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sunrise-plugin-sdk",
+]
+
+[[package]]
 name = "sunrise-jobs"
 version = "0.1.0"
 dependencies = [
@@ -181,6 +190,15 @@ dependencies = [
 
 [[package]]
 name = "sunrise-mail"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sunrise-plugin-sdk",
+]
+
+[[package]]
+name = "sunrise-npcs"
 version = "0.1.0"
 dependencies = [
  "serde",
@@ -225,6 +243,15 @@ dependencies = [
 
 [[package]]
 name = "sunrise-sleep"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sunrise-plugin-sdk",
+]
+
+[[package]]
+name = "sunrise-tickets"
 version = "0.1.0"
 dependencies = [
  "serde",

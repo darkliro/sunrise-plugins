@@ -1,0 +1,23 @@
+name = "Sunrise Tickets"
+summary = "In-game support tickets with staff triage priority, status workflow and panel snapshot export."
+description = """
+In-game support tickets with staff triage priority, status workflow and panel snapshot export.
+
+## Features
+
+- Player support tickets with validation and per-player open ticket limits\n- Status workflow open, claimed and closed with reopen tracking\n- Staff triage with low, normal, high and urgent priorities\n- Staff claiming, owner/staff comments and status-filtered listing\n- /ticket create, list, view, claim, priority, comment, close and reopen\n- sunrise-panel snapshot JSON export with aggregate metrics and zero secrets
+
+## Requirements
+
+- Sunrise server with Plugin SDK 8.2 (API 0.2)
+"""
+authors = ["darkliro"]
+license = "PolyForm-Shield-1.0.0"
+homepage = "https://github.com/darkliro/sunrise-plugins"
+issues = "https://github.com/darkliro/sunrise-plugins/issues"
+icon = "icon.png"
+categories = ["management", "moderation"]
+
+[[screenshots]]
+path = "page/overview.png"
+caption = "Sunrise Tickets overview"

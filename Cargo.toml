@@ -15,4 +15,7 @@ members = [
     "sunrise-graves",
     "sunrise-backpacks",
     "sunrise-sleep",
+    "sunrise-holograms",
+    "sunrise-npcs",
+    "sunrise-tickets",
 ]
