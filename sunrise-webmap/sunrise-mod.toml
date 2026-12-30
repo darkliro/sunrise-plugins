@@ -1,0 +1,12 @@
+id = "sunrise_webmap"
+name = "Sunrise Webmap"
+version = "0.1.0"
+description = "Per-world tile index, named markers, vanish-aware player pins and /webmap with panel export"
+license = "PolyForm-Shield-1.0.0"
+api = "0.2"
+side = "server"
+capabilities = ["registries"]
+
+[native]
+game = "26.3"
+sunrise = "72f9a5b6c515ff687ef9df646bb2b897d59b4f8c"

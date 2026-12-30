@@ -18,4 +18,7 @@ members = [
     "sunrise-holograms",
     "sunrise-npcs",
     "sunrise-tickets",
+    "sunrise-webmap",
+    "sunrise-anticheat",
+    "sunrise-customitems",
 ]

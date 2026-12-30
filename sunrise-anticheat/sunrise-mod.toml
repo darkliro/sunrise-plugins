@@ -1,0 +1,12 @@
+id = "sunrise_anticheat"
+name = "Sunrise AntiCheat"
+version = "0.1.0"
+description = "Deterministic movement and combat checks with VL decay, staff alerts, progressive actions and /ac"
+license = "PolyForm-Shield-1.0.0"
+api = "0.2"
+side = "server"
+capabilities = ["registries"]
+
+[native]
+game = "26.3"
+sunrise = "72f9a5b6c515ff687ef9df646bb2b897d59b4f8c"

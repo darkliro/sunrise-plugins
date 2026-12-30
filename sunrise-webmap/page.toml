@@ -1,0 +1,27 @@
+name = "Sunrise Webmap"
+summary = "Per-world tile index with dirty queue, named markers, vanish-aware player pins and /webmap."
+description = """
+Per-world tile index with dirty queue, named markers, vanish-aware player pins and /webmap.
+
+## Features
+
+- Per-world tile metadata with 2D and isometric projections and floor-correct region math\n
+- Dirty tile queue with dedupe and flush, plus world registration and tile limits\n
+- Named spawn, warp, claim and custom markers with validation and CRUD\n
+- Online player pins that respect vanish and hidden flags\n
+- /webmap status, markers, addmarker, delmarker, players, dirty, flush and export\n
+- sunrise-panel snapshot JSON export with aggregate metrics and zero secrets\n
+## Requirements
+
+- Sunrise server with Plugin SDK 8.2 (API 0.2)
+"""
+authors = ["darkliro"]
+license = "PolyForm-Shield-1.0.0"
+homepage = "https://github.com/darkliro/sunrise-plugins"
+issues = "https://github.com/darkliro/sunrise-plugins/issues"
+icon = "icon.png"
+categories = ["world", "ui"]
+
+[[screenshots]]
+path = "page/overview.png"
+caption = "Sunrise Webmap overview"

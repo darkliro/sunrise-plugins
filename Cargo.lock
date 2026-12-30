@@ -107,6 +107,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "sunrise-anticheat"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sunrise-plugin-sdk",
+]
+
+[[package]]
 name = "sunrise-backpacks"
 version = "0.1.0"
 dependencies = [
@@ -135,6 +144,15 @@ dependencies = [
 
 [[package]]
 name = "sunrise-crates"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sunrise-plugin-sdk",
+]
+
+[[package]]
+name = "sunrise-customitems"
 version = "0.1.0"
 dependencies = [
  "serde",
@@ -261,6 +279,15 @@ dependencies = [
 
 [[package]]
 name = "sunrise-voting"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sunrise-plugin-sdk",
+]
+
+[[package]]
+name = "sunrise-webmap"
 version = "0.1.0"
 dependencies = [
  "serde",
