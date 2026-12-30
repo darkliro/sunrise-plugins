@@ -6,7 +6,9 @@ Force-loaded chunk management for Sunrise servers backed by owner-bound chunk ti
 ## Features
 
 - Persistent forced chunk loaders keyed by world and chunk coordinates
-- Owner-bound ticket acquisition with per-plugin and per-world quota enforcement and rollback
+- Owner-bound ticket acquisition with global, per-world and per-world override quotas and rollback
+- Duration/fuel limits, owner-offline expiry, border preview and admin inspect/tp/purge commands
+- PlaceholderAPI expansion (`%chunkloaders_count%`, `%chunkloaders_active%`, ...)
 - Automatic WorldLoad resync and WorldUnload cleanup for persisted loaders
 - Per-loader and global freeze/unfreeze that protect loaded chunks from removal
 - /cl status, list, top, add, remove, freeze, unfreeze, reload commands
