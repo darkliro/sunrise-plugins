@@ -1,11 +1,11 @@
 name = "Sunrise Discord"
-summary = "Bidirectional Discord chat bridge with join, leave, death and advancement alerts, a staff console channel and /discord link codes."
+summary = "Bidirectional Discord bridge with off-tick inbound polling, rich alerts, role permission sync, an allowlisted staff console and 2FA account linking."
 description = """
-Bidirectional Discord chat bridge with join, leave, death and advancement alerts, a staff console channel and /discord link codes.
+Bidirectional Discord bridge with off-tick inbound polling, rich alerts, role permission sync, an allowlisted staff console and 2FA account linking.
 
 ## Features
 
-- Bidirectional chat bridge configuration with channel routing\n- Join, leave, death and advancement alert toggles\n- Staff console channel routing\n- /discord link code flow with expiring codes\n- Credentials loaded only from 0600 regular non-symlink files and always redacted
+- Bidirectional chat bridge with off-tick webhook delivery and inbound polling\n- Rich join, leave, death and advancement embeds\n- Webhook rate-limit backoff and circuit breaker\n- Discord role to permission sync\n- Allowlisted staff console command relay\n- Two-factor /discord link flow with expiring codes\n- Credentials loaded only from 0600 regular non-symlink files and always redacted
 
 ## Requirements
 

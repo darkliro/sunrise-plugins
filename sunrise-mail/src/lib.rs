@@ -14,10 +14,13 @@ use sunrise_plugin_sdk::command::{ArgSpec, CommandContext, CommandSpec};
 use sunrise_plugin_sdk::component::Component;
 use sunrise_plugin_sdk::config::ConfigStore;
 use sunrise_plugin_sdk::error::SdkResult;
+use sunrise_plugin_sdk::escrow::EscrowTx;
 use sunrise_plugin_sdk::event::EventPriority;
 use sunrise_plugin_sdk::events::player::PlayerJoinEvent;
 use sunrise_plugin_sdk::folia::FoliaTaskId;
 use sunrise_plugin_sdk::identity::PlayerId;
+use sunrise_plugin_sdk::item::ItemStack;
+use sunrise_plugin_sdk::pdc::NamespacedKey;
 use sunrise_plugin_sdk::plugin::{ApiVersion, CommandResult, PluginMeta};
 use sunrise_plugin_sdk::prelude::{Plugin, PluginContext};
 
@@ -33,6 +36,12 @@ pub const MAX_ANNOUNCEMENTS: usize = 32;
 pub const CONFIG_PATH: &str = "mail.toml";
 pub const STATE_FILE: &str = "mail-state.json";
 const STATE_VERSION: u32 = 1;
+const DEFAULT_MAIL_TTL_MS: u64 = 30 * 24 * 60 * 60 * 1_000;
+const MAX_MAIL_TTL_MS: u64 = 365 * 24 * 60 * 60 * 1_000;
+const DEFAULT_SEND_COOLDOWN_MS: u64 = 1_000;
+const MAX_SEND_COOLDOWN_MS: u64 = 60_000;
+const DEFAULT_MAX_ATTACHMENTS: usize = 4;
+const EXPIRY_INTERVAL_TICKS: u64 = 20;
 
 mod storage;
 use crate::storage::{atomic_write, confined_read_path, confined_write_path};
@@ -42,6 +51,10 @@ use crate::storage::{atomic_write, confined_read_path, confined_write_path};
 pub struct MailConfig {
     pub announcements_enabled: bool,
     pub announcement_interval_ticks: u64,
+    pub mail_ttl_ms: u64,
+    pub send_cooldown_ms: u64,
+    pub max_attachments: usize,
+    pub groups: BTreeMap<String, String>,
 }
 
 impl Default for MailConfig {
@@ -49,6 +62,10 @@ impl Default for MailConfig {
         Self {
             announcements_enabled: true,
             announcement_interval_ticks: 20,
+            mail_ttl_ms: DEFAULT_MAIL_TTL_MS,
+            send_cooldown_ms: DEFAULT_SEND_COOLDOWN_MS,
+            max_attachments: DEFAULT_MAX_ATTACHMENTS,
+            groups: BTreeMap::new(),
         }
     }
 }
@@ -57,6 +74,9 @@ impl MailConfig {
     #[must_use]
     pub fn normalized(mut self) -> Self {
         self.announcement_interval_ticks = self.announcement_interval_ticks.clamp(1, 1_200);
+        self.mail_ttl_ms = self.mail_ttl_ms.min(MAX_MAIL_TTL_MS);
+        self.send_cooldown_ms = self.send_cooldown_ms.min(MAX_SEND_COOLDOWN_MS);
+        self.max_attachments = self.max_attachments.min(8);
         self
     }
 }
@@ -97,6 +117,14 @@ pub enum MailError {
     InvalidInterval,
     AnnouncementNotFound,
     TooManyAnnouncements,
+    RateLimited { wait_ms: u64 },
+    TooManyAttachments,
+    InvalidAttachment,
+    AttachmentNotFound,
+    AttachmentAlreadyClaimed,
+    AttachmentNotDelivered,
+    EscrowUnavailable,
+    PlayerOffline,
 }
 
 impl fmt::Display for MailError {
@@ -115,11 +143,83 @@ impl fmt::Display for MailError {
             Self::InvalidInterval => f.write_str("announcement interval must be at least 1 second"),
             Self::AnnouncementNotFound => f.write_str("announcement was not found"),
             Self::TooManyAnnouncements => f.write_str("too many announcements configured"),
+            Self::RateLimited { wait_ms } => {
+                write!(f, "please wait {}ms before sending more mail", wait_ms)
+            }
+            Self::TooManyAttachments => f.write_str("too many attachments on this mail"),
+            Self::InvalidAttachment => f.write_str("invalid attachment"),
+            Self::AttachmentNotFound => f.write_str("attachment was not found"),
+            Self::AttachmentAlreadyClaimed => f.write_str("attachment was already claimed"),
+            Self::AttachmentNotDelivered => {
+                f.write_str("attachment could not be delivered (inventory may be full)")
+            }
+            Self::EscrowUnavailable => {
+                f.write_str("Vault escrow is unavailable for money attachments")
+            }
+            Self::PlayerOffline => f.write_str("player must be online"),
         }
     }
 }
 
 impl std::error::Error for MailError {}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum AttachmentKind {
+    Item { item: Box<ItemStack> },
+    Money { amount: u64 },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StoredAttachment {
+    pub id: u64,
+    pub kind: AttachmentKind,
+    pub claimed: bool,
+    #[serde(default)]
+    pub escrow_tx_id: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct AttachmentView {
+    pub id: u64,
+    pub kind: String,
+    pub description: String,
+    pub claimed: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum AttachmentInput {
+    Item(Box<ItemStack>),
+    Money {
+        amount: u64,
+        escrow_tx_id: Option<u64>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ClaimedAttachment {
+    pub id: u64,
+    pub mail_id: u64,
+    pub kind: AttachmentKind,
+    pub escrow_tx_id: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExpiredMail {
+    pub recipient: PlayerId,
+    pub mail_id: u64,
+    pub from: PlayerId,
+    pub from_name: String,
+    pub subject: String,
+    pub attachments: Vec<StoredAttachment>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MailFilter {
+    All,
+    Unread,
+    Read,
+    WithAttachments,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct MailSummary {
@@ -129,6 +229,9 @@ pub struct MailSummary {
     pub subject: String,
     pub read: bool,
     pub sent_at_ms: u64,
+    pub expires_at_ms: u64,
+    pub attachment_count: usize,
+    pub unclaimed_attachments: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -140,6 +243,8 @@ pub struct MailView {
     pub body: String,
     pub read: bool,
     pub sent_at_ms: u64,
+    pub expires_at_ms: u64,
+    pub attachments: Vec<AttachmentView>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -150,7 +255,7 @@ pub struct AnnouncementView {
     pub next_at_ms: u64,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct StoredMail {
     id: u64,
     from: PlayerId,
@@ -159,9 +264,39 @@ struct StoredMail {
     body: String,
     read: bool,
     sent_at_ms: u64,
+    #[serde(default)]
+    expires_at_ms: u64,
+    #[serde(default)]
+    attachments: Vec<StoredAttachment>,
+}
+
+impl StoredAttachment {
+    fn view(&self) -> AttachmentView {
+        match &self.kind {
+            AttachmentKind::Item { item } => AttachmentView {
+                id: self.id,
+                kind: "item".to_owned(),
+                description: format!("{}x {}", item.amount, item.material.key()),
+                claimed: self.claimed,
+            },
+            AttachmentKind::Money { amount } => AttachmentView {
+                id: self.id,
+                kind: "money".to_owned(),
+                description: format!("{amount} coins"),
+                claimed: self.claimed,
+            },
+        }
+    }
 }
 
 impl StoredMail {
+    fn unclaimed_attachments(&self) -> usize {
+        self.attachments
+            .iter()
+            .filter(|attachment| !attachment.claimed)
+            .count()
+    }
+
     fn summary(&self) -> MailSummary {
         MailSummary {
             id: self.id,
@@ -170,6 +305,9 @@ impl StoredMail {
             subject: self.subject.clone(),
             read: self.read,
             sent_at_ms: self.sent_at_ms,
+            expires_at_ms: self.expires_at_ms,
+            attachment_count: self.attachments.len(),
+            unclaimed_attachments: self.unclaimed_attachments(),
         }
     }
 
@@ -182,6 +320,12 @@ impl StoredMail {
             body: self.body.clone(),
             read: self.read,
             sent_at_ms: self.sent_at_ms,
+            expires_at_ms: self.expires_at_ms,
+            attachments: self
+                .attachments
+                .iter()
+                .map(StoredAttachment::view)
+                .collect(),
         }
     }
 }
@@ -221,6 +365,12 @@ struct StoredState {
     #[serde(default)]
     mail_deleted: u64,
     #[serde(default)]
+    mail_expired: u64,
+    #[serde(default)]
+    attachments_claimed: u64,
+    #[serde(default)]
+    next_attachment_id: u64,
+    #[serde(default)]
     announcements_sent: u64,
 }
 
@@ -239,11 +389,15 @@ struct ServiceState {
     announcements: Vec<StoredAnnouncement>,
     next_mail_id: u64,
     next_announcement_id: u64,
+    next_attachment_id: u64,
     mail_sent: u64,
     mail_read: u64,
     mail_cleared: u64,
     mail_deleted: u64,
+    mail_expired: u64,
+    attachments_claimed: u64,
     announcements_sent: u64,
+    last_send_ms: BTreeMap<PlayerId, u64>,
     revision: u64,
 }
 
@@ -270,11 +424,15 @@ impl MailService {
                 announcements: Vec::new(),
                 next_mail_id: 1,
                 next_announcement_id: 1,
+                next_attachment_id: 1,
                 mail_sent: 0,
                 mail_read: 0,
                 mail_cleared: 0,
                 mail_deleted: 0,
+                mail_expired: 0,
+                attachments_claimed: 0,
                 announcements_sent: 0,
+                last_send_ms: BTreeMap::new(),
                 revision: 0,
             }),
             clock,
@@ -335,10 +493,13 @@ impl MailService {
                 announcements: state.announcements.clone(),
                 next_mail_id: state.next_mail_id,
                 next_announcement_id: state.next_announcement_id,
+                next_attachment_id: state.next_attachment_id,
                 mail_sent: state.mail_sent,
                 mail_read: state.mail_read,
                 mail_cleared: state.mail_cleared,
                 mail_deleted: state.mail_deleted,
+                mail_expired: state.mail_expired,
+                attachments_claimed: state.attachments_claimed,
                 announcements_sent: state.announcements_sent,
             },
         ))
@@ -379,10 +540,13 @@ impl MailService {
         state.announcements = stored.announcements;
         state.next_mail_id = stored.next_mail_id.max(1);
         state.next_announcement_id = stored.next_announcement_id.max(1);
+        state.next_attachment_id = stored.next_attachment_id.max(1);
         state.mail_sent = stored.mail_sent;
         state.mail_read = stored.mail_read;
         state.mail_cleared = stored.mail_cleared;
         state.mail_deleted = stored.mail_deleted;
+        state.mail_expired = stored.mail_expired;
+        state.attachments_claimed = stored.attachments_claimed;
         state.announcements_sent = stored.announcements_sent;
         state.revision = state.revision.saturating_add(1);
         Ok(true)
@@ -465,6 +629,52 @@ impl MailService {
         Ok(trimmed.to_owned())
     }
 
+    fn build_attachments(
+        state: &mut ServiceState,
+        inputs: Vec<AttachmentInput>,
+    ) -> Result<Vec<StoredAttachment>, MailError> {
+        if inputs.len() > state.config.max_attachments {
+            return Err(MailError::TooManyAttachments);
+        }
+        let mut attachments = Vec::with_capacity(inputs.len());
+        for input in inputs {
+            let (kind, escrow_tx_id) = match input {
+                AttachmentInput::Item(item) => {
+                    if item.is_empty() {
+                        return Err(MailError::InvalidAttachment);
+                    }
+                    (AttachmentKind::Item { item }, None)
+                }
+                AttachmentInput::Money {
+                    amount,
+                    escrow_tx_id,
+                } => {
+                    if amount == 0 {
+                        return Err(MailError::InvalidAttachment);
+                    }
+                    (AttachmentKind::Money { amount }, escrow_tx_id)
+                }
+            };
+            let id = state.next_attachment_id;
+            state.next_attachment_id = state.next_attachment_id.saturating_add(1);
+            attachments.push(StoredAttachment {
+                id,
+                kind,
+                claimed: false,
+                escrow_tx_id,
+            });
+        }
+        Ok(attachments)
+    }
+
+    fn expiry_for(&self, now: u64, ttl_ms: u64) -> u64 {
+        if ttl_ms == 0 {
+            0
+        } else {
+            now.saturating_add(ttl_ms)
+        }
+    }
+
     pub fn send_mail(
         &self,
         from: PlayerId,
@@ -473,9 +683,83 @@ impl MailService {
         subject: &str,
         body: &str,
     ) -> Result<MailView, MailError> {
+        self.send_mail_with_attachments(from, from_name, to, subject, body, Vec::new())
+    }
+
+    pub fn send_mail_with_attachments(
+        &self,
+        from: PlayerId,
+        from_name: &str,
+        to: PlayerId,
+        subject: &str,
+        body: &str,
+        attachments: Vec<AttachmentInput>,
+    ) -> Result<MailView, MailError> {
         if from == to {
             return Err(MailError::SelfMail);
         }
+        let subject = Self::normalize_subject(subject)?;
+        let body = Self::normalize_body(body)?;
+        let now = self.now();
+        let outcome = (|| {
+            let mut state = self.lock();
+            if from != PlayerId::new(0) {
+                let cooldown = state.config.send_cooldown_ms;
+                if cooldown > 0
+                    && let Some(last) = state.last_send_ms.get(&from).copied()
+                {
+                    let ready_at = last.saturating_add(cooldown);
+                    if now < ready_at {
+                        return Err(MailError::RateLimited {
+                            wait_ms: ready_at - now,
+                        });
+                    }
+                }
+            }
+            if state
+                .inboxes
+                .get(&to)
+                .is_some_and(|inbox| inbox.len() >= MAX_INBOX)
+            {
+                return Err(MailError::InboxFull);
+            }
+            let ttl_ms = state.config.mail_ttl_ms;
+            let stored_attachments = Self::build_attachments(&mut state, attachments)?;
+            let id = state.next_mail_id;
+            state.next_mail_id = state.next_mail_id.saturating_add(1);
+            let mail = StoredMail {
+                id,
+                from,
+                from_name: from_name.to_owned(),
+                subject: subject.clone(),
+                body: body.clone(),
+                read: false,
+                sent_at_ms: now,
+                expires_at_ms: self.expiry_for(now, ttl_ms),
+                attachments: stored_attachments,
+            };
+            let view = mail.view();
+            state.inboxes.entry(to).or_default().push(mail);
+            state.mail_sent = state.mail_sent.saturating_add(1);
+            if from != PlayerId::new(0) {
+                state.last_send_ms.insert(from, now);
+            }
+            state.revision = state.revision.saturating_add(1);
+            Ok(view)
+        })();
+        if outcome.is_ok() {
+            self.persist_state_async();
+        }
+        outcome
+    }
+
+    pub fn send_system_mail(
+        &self,
+        to: PlayerId,
+        subject: &str,
+        body: &str,
+        attachments: Vec<AttachmentInput>,
+    ) -> Result<MailView, MailError> {
         let subject = Self::normalize_subject(subject)?;
         let body = Self::normalize_body(body)?;
         let now = self.now();
@@ -488,16 +772,19 @@ impl MailService {
             {
                 return Err(MailError::InboxFull);
             }
+            let stored_attachments = Self::build_attachments(&mut state, attachments)?;
             let id = state.next_mail_id;
             state.next_mail_id = state.next_mail_id.saturating_add(1);
             let mail = StoredMail {
                 id,
-                from,
-                from_name: from_name.to_owned(),
-                subject: subject.clone(),
-                body: body.clone(),
+                from: PlayerId::new(0),
+                from_name: "Server".to_owned(),
+                subject,
+                body,
                 read: false,
                 sent_at_ms: now,
+                expires_at_ms: 0,
+                attachments: stored_attachments,
             };
             let view = mail.view();
             state.inboxes.entry(to).or_default().push(mail);
@@ -552,6 +839,7 @@ impl MailService {
         let mut sent = 0usize;
         {
             let mut state = self.lock();
+            let ttl_ms = state.config.mail_ttl_ms;
             for recipient in unique {
                 if from == Some(recipient) {
                     continue;
@@ -577,6 +865,8 @@ impl MailService {
                         body: body.clone(),
                         read: false,
                         sent_at_ms: now,
+                        expires_at_ms: self.expiry_for(now, ttl_ms),
+                        attachments: Vec::new(),
                     });
                 state.mail_sent = state.mail_sent.saturating_add(1);
                 state.revision = state.revision.saturating_add(1);
@@ -600,12 +890,42 @@ impl MailService {
 
     #[must_use]
     pub fn inbox_page(&self, player: PlayerId, page: usize, page_size: usize) -> InboxPage {
+        self.inbox_filtered(player, page, page_size, "", MailFilter::All)
+    }
+
+    #[must_use]
+    pub fn inbox_filtered(
+        &self,
+        player: PlayerId,
+        page: usize,
+        page_size: usize,
+        query: &str,
+        filter: MailFilter,
+    ) -> InboxPage {
         let page_size = page_size.clamp(1, 50);
+        let query = query.trim().to_ascii_lowercase();
         let state = self.lock();
         let all: Vec<MailSummary> = state
             .inboxes
             .get(&player)
-            .map(|inbox| inbox.iter().map(StoredMail::summary).collect())
+            .map(|inbox| {
+                inbox
+                    .iter()
+                    .filter(|mail| match filter {
+                        MailFilter::All => true,
+                        MailFilter::Unread => !mail.read,
+                        MailFilter::Read => mail.read,
+                        MailFilter::WithAttachments => mail.unclaimed_attachments() > 0,
+                    })
+                    .filter(|mail| {
+                        query.is_empty()
+                            || mail.subject.to_ascii_lowercase().contains(&query)
+                            || mail.body.to_ascii_lowercase().contains(&query)
+                            || mail.from_name.to_ascii_lowercase().contains(&query)
+                    })
+                    .map(StoredMail::summary)
+                    .collect()
+            })
             .unwrap_or_default();
         let total = all.len();
         let total_pages = total.div_ceil(page_size);
@@ -622,6 +942,16 @@ impl MailService {
             total_pages,
             mails,
         }
+    }
+
+    #[must_use]
+    pub fn search_inbox(
+        &self,
+        player: PlayerId,
+        query: &str,
+        filter: MailFilter,
+    ) -> Vec<MailSummary> {
+        self.inbox_filtered(player, 1, 50, query, filter).mails
     }
 
     #[must_use]
@@ -699,6 +1029,178 @@ impl MailService {
             self.persist_state_async();
         }
         removed
+    }
+
+    pub fn unclaimed_attachments(
+        &self,
+        player: PlayerId,
+        mail_id: u64,
+    ) -> Result<Vec<StoredAttachment>, MailError> {
+        let state = self.lock();
+        let mail = state
+            .inboxes
+            .get(&player)
+            .and_then(|inbox| inbox.iter().find(|mail| mail.id == mail_id))
+            .ok_or(MailError::MailNotFound)?;
+        Ok(mail
+            .attachments
+            .iter()
+            .filter(|attachment| !attachment.claimed)
+            .cloned()
+            .collect())
+    }
+
+    pub fn begin_claim(
+        &self,
+        player: PlayerId,
+        mail_id: u64,
+        attachment_id: u64,
+    ) -> Result<ClaimedAttachment, MailError> {
+        let outcome = (|| {
+            let mut state = self.lock();
+            let mail = state
+                .inboxes
+                .get_mut(&player)
+                .and_then(|inbox| inbox.iter_mut().find(|mail| mail.id == mail_id))
+                .ok_or(MailError::MailNotFound)?;
+            let attachment = mail
+                .attachments
+                .iter_mut()
+                .find(|attachment| attachment.id == attachment_id)
+                .ok_or(MailError::AttachmentNotFound)?;
+            if attachment.claimed {
+                return Err(MailError::AttachmentAlreadyClaimed);
+            }
+            attachment.claimed = true;
+            let claimed = ClaimedAttachment {
+                id: attachment.id,
+                mail_id,
+                kind: attachment.kind.clone(),
+                escrow_tx_id: attachment.escrow_tx_id,
+            };
+            state.revision = state.revision.saturating_add(1);
+            Ok(claimed)
+        })();
+        if outcome.is_ok() {
+            self.persist_state_async();
+        }
+        outcome
+    }
+
+    pub fn finalize_claim(
+        &self,
+        player: PlayerId,
+        mail_id: u64,
+        attachment_id: u64,
+    ) -> Result<(), MailError> {
+        let outcome = (|| {
+            let mut state = self.lock();
+            let mail = state
+                .inboxes
+                .get(&player)
+                .and_then(|inbox| inbox.iter().find(|mail| mail.id == mail_id))
+                .ok_or(MailError::MailNotFound)?;
+            if !mail
+                .attachments
+                .iter()
+                .any(|attachment| attachment.id == attachment_id && attachment.claimed)
+            {
+                return Err(MailError::AttachmentNotFound);
+            }
+            state.attachments_claimed = state.attachments_claimed.saturating_add(1);
+            state.revision = state.revision.saturating_add(1);
+            Ok(())
+        })();
+        if outcome.is_ok() {
+            self.persist_state_async();
+        }
+        outcome
+    }
+
+    pub fn rollback_claim(
+        &self,
+        player: PlayerId,
+        mail_id: u64,
+        attachment_id: u64,
+    ) -> Result<(), MailError> {
+        let outcome = (|| {
+            let mut state = self.lock();
+            let mail = state
+                .inboxes
+                .get_mut(&player)
+                .and_then(|inbox| inbox.iter_mut().find(|mail| mail.id == mail_id))
+                .ok_or(MailError::MailNotFound)?;
+            let attachment = mail
+                .attachments
+                .iter_mut()
+                .find(|attachment| attachment.id == attachment_id)
+                .ok_or(MailError::AttachmentNotFound)?;
+            attachment.claimed = false;
+            state.revision = state.revision.saturating_add(1);
+            Ok(())
+        })();
+        if outcome.is_ok() {
+            self.persist_state_async();
+        }
+        outcome
+    }
+
+    /// Removes expired mails and returns their unclaimed attachments for bounce/cancel handling.
+    pub fn purge_expired(&self, now_ms: u64) -> Vec<ExpiredMail> {
+        let mut expired = Vec::new();
+        let mut changed = false;
+        {
+            let mut state = self.lock();
+            let mut empty_players = Vec::new();
+            let mut expired_count = 0u64;
+            for (player, inbox) in state.inboxes.iter_mut() {
+                let mut index = 0;
+                while index < inbox.len() {
+                    let is_expired =
+                        inbox[index].expires_at_ms != 0 && inbox[index].expires_at_ms <= now_ms;
+                    if !is_expired {
+                        index += 1;
+                        continue;
+                    }
+                    let removed = inbox.remove(index);
+                    changed = true;
+                    expired_count = expired_count.saturating_add(1);
+                    let mail_id = removed.id;
+                    let from = removed.from;
+                    let from_name = removed.from_name;
+                    let subject = removed.subject;
+                    let unclaimed: Vec<StoredAttachment> = removed
+                        .attachments
+                        .into_iter()
+                        .filter(|attachment| !attachment.claimed)
+                        .collect();
+                    if !unclaimed.is_empty() {
+                        expired.push(ExpiredMail {
+                            recipient: *player,
+                            mail_id,
+                            from,
+                            from_name,
+                            subject,
+                            attachments: unclaimed,
+                        });
+                    }
+                }
+                if inbox.is_empty() {
+                    empty_players.push(*player);
+                }
+            }
+            for player in empty_players {
+                state.inboxes.remove(&player);
+            }
+            if changed {
+                state.mail_expired = state.mail_expired.saturating_add(expired_count);
+                state.revision = state.revision.saturating_add(1);
+            }
+        }
+        if changed {
+            self.persist_state_async();
+        }
+        expired
     }
 
     pub fn add_announcement(
@@ -842,6 +1344,8 @@ impl MailService {
             mail_read: state.mail_read,
             mail_cleared: state.mail_cleared,
             mail_deleted: state.mail_deleted,
+            mail_expired: state.mail_expired,
+            attachments_claimed: state.attachments_claimed,
             announcements: state.announcements.len(),
             announcements_sent: state.announcements_sent,
         }
@@ -899,6 +1403,8 @@ pub struct MailPanelSnapshot {
     pub mail_read: u64,
     pub mail_cleared: u64,
     pub mail_deleted: u64,
+    pub mail_expired: u64,
+    pub attachments_claimed: u64,
     pub announcements: usize,
     pub announcements_sent: u64,
 }
@@ -918,7 +1424,7 @@ pub fn plugin_meta() -> PluginMeta {
 pub struct SunriseMailPlugin {
     meta: PluginMeta,
     service: Arc<MailService>,
-    task: Mutex<Option<FoliaTaskId>>,
+    tasks: Mutex<Vec<FoliaTaskId>>,
 }
 
 impl SunriseMailPlugin {
@@ -932,7 +1438,7 @@ impl SunriseMailPlugin {
         Self {
             meta: plugin_meta(),
             service,
-            task: Mutex::new(None),
+            tasks: Mutex::new(Vec::new()),
         }
     }
 
@@ -994,12 +1500,59 @@ fn register_commands(ctx: &mut PluginContext<'_>, service: Arc<MailService>) -> 
             )
             .subcommand(CommandSpec::new("read").arg(ArgSpec::required("id")))
             .subcommand(CommandSpec::new("delete").arg(ArgSpec::required("id")))
+            .subcommand(CommandSpec::new("claim").arg(ArgSpec::required("id")))
             .subcommand(CommandSpec::new("clear"))
+            .subcommand(
+                CommandSpec::new("search").arg(
+                    ArgSpec::required("query")
+                        .with_type(sunrise_plugin_sdk::brigadier::ArgumentType::GreedyString),
+                ),
+            )
+            .subcommand(CommandSpec::new("unread"))
             .subcommand(
                 CommandSpec::new("sendall").arg(
                     ArgSpec::required("message")
                         .with_type(sunrise_plugin_sdk::brigadier::ArgumentType::GreedyString),
                 ),
+            )
+            .subcommand(
+                CommandSpec::new("senditem")
+                    .arg(
+                        ArgSpec::required("player")
+                            .with_type(sunrise_plugin_sdk::brigadier::ArgumentType::Word),
+                    )
+                    .arg(
+                        ArgSpec::required("message")
+                            .with_type(sunrise_plugin_sdk::brigadier::ArgumentType::GreedyString),
+                    ),
+            )
+            .subcommand(
+                CommandSpec::new("sendmoney")
+                    .arg(
+                        ArgSpec::required("player")
+                            .with_type(sunrise_plugin_sdk::brigadier::ArgumentType::Word),
+                    )
+                    .arg(
+                        ArgSpec::required("amount").with_type(ArgumentType::Integer {
+                            min: 1,
+                            max: i32::MAX,
+                        }),
+                    )
+                    .arg(
+                        ArgSpec::required("message")
+                            .with_type(sunrise_plugin_sdk::brigadier::ArgumentType::GreedyString),
+                    ),
+            )
+            .subcommand(
+                CommandSpec::new("sendgroup")
+                    .arg(
+                        ArgSpec::required("group")
+                            .with_type(sunrise_plugin_sdk::brigadier::ArgumentType::Word),
+                    )
+                    .arg(
+                        ArgSpec::required("message")
+                            .with_type(sunrise_plugin_sdk::brigadier::ArgumentType::GreedyString),
+                    ),
             ),
         Box::new(move |command_ctx, server, sink| {
             handle_mail_command(&mail_service, command_ctx, server, sink)
@@ -1042,6 +1595,102 @@ fn resolve_player(
         .or_else(|| server.offline_player_by_name(raw).map(|player| player.id()))
 }
 
+fn money_currency() -> Option<NamespacedKey> {
+    NamespacedKey::parse("sunrise:coins").ok()
+}
+
+fn deliver_claimed_attachment(
+    service: &MailService,
+    server: &mut dyn sunrise_plugin_sdk::prelude::ServerContext,
+    player: PlayerId,
+    claimed: &ClaimedAttachment,
+) -> Result<String, MailError> {
+    match &claimed.kind {
+        AttachmentKind::Item { item } => {
+            let item = item.as_ref();
+            let mut delivered = false;
+            server.with_player(player, &mut |target| {
+                let mut trial = target.inventory().clone();
+                let leftover = trial.add_item(item.clone(), item.max_stack_size());
+                if leftover.is_none() {
+                    delivered = target
+                        .inventory_mut()
+                        .set_contents(trial.get_contents())
+                        .is_ok();
+                }
+            });
+            if !delivered {
+                let _ = service.rollback_claim(player, claimed.mail_id, claimed.id);
+                return Err(if server.online_player_ids().contains(&player) {
+                    MailError::AttachmentNotDelivered
+                } else {
+                    MailError::PlayerOffline
+                });
+            }
+            service.finalize_claim(player, claimed.mail_id, claimed.id)?;
+            Ok(format!(
+                "claimed item {}x {}",
+                item.amount,
+                item.material.key()
+            ))
+        }
+        AttachmentKind::Money { amount } => {
+            let Some(tx_id) = claimed.escrow_tx_id else {
+                let _ = service.rollback_claim(player, claimed.mail_id, claimed.id);
+                return Err(MailError::EscrowUnavailable);
+            };
+            let Some(host) = server.escrow_host() else {
+                let _ = service.rollback_claim(player, claimed.mail_id, claimed.id);
+                return Err(MailError::EscrowUnavailable);
+            };
+            match host.commit_escrow(tx_id) {
+                Ok(true) => {
+                    service.finalize_claim(player, claimed.mail_id, claimed.id)?;
+                    Ok(format!("claimed {amount} coins"))
+                }
+                _ => {
+                    let _ = service.rollback_claim(player, claimed.mail_id, claimed.id);
+                    Err(MailError::AttachmentNotDelivered)
+                }
+            }
+        }
+    }
+}
+
+fn handle_expired_mail(
+    service: &MailService,
+    server: &mut dyn sunrise_plugin_sdk::prelude::ServerContext,
+) -> usize {
+    let expired = service.purge_expired(system_clock_millis());
+    let count = expired.len();
+    for entry in expired {
+        let mut return_items = Vec::new();
+        for attachment in entry.attachments {
+            match attachment.kind {
+                AttachmentKind::Item { item } => {
+                    return_items.push(AttachmentInput::Item(item));
+                }
+                AttachmentKind::Money { .. } => {
+                    if let Some(tx_id) = attachment.escrow_tx_id
+                        && let Some(host) = server.escrow_host()
+                    {
+                        let _ = host.cancel_escrow(tx_id);
+                    }
+                }
+            }
+        }
+        if !return_items.is_empty() && entry.from != PlayerId::new(0) {
+            let _ = service.send_system_mail(
+                entry.from,
+                &format!("Returned mail: {}", entry.subject),
+                "Attachments returned because the mail expired.",
+                return_items,
+            );
+        }
+    }
+    count
+}
+
 fn handle_mail_command(
     service: &MailService,
     ctx: &CommandContext<'_>,
@@ -1049,7 +1698,7 @@ fn handle_mail_command(
     sink: &mut dyn sunrise_plugin_sdk::actor::MessageSink,
 ) -> CommandResult {
     let Some(sub) = ctx.args.first().map(String::as_str) else {
-        let usage = "[Mail] Usage: /mail <inbox|send|read|clear>";
+        let usage = "[Mail] Usage: /mail <inbox|send|senditem|sendmoney|sendgroup|sendall|reply|read|delete|claim|search|unread|clear>";
         sink.send_message(usage);
         return CommandResult::Usage(usage.to_owned());
     };
@@ -1142,6 +1791,301 @@ fn handle_mail_command(
             match service.delete_mail(player, id) {
                 Ok(()) => {
                     let message = format!("{MAIL_PREFIX} Deleted mail #{id}.");
+                    sink.send_message(&message);
+                    CommandResult::Ok(Some(message))
+                }
+                Err(err) => {
+                    let message = format!("{MAIL_PREFIX} {err}");
+                    sink.send_message(&message);
+                    CommandResult::Error(message)
+                }
+            }
+        }
+        "claim" => {
+            let Some(raw_id) = ctx.args.get(1) else {
+                return CommandResult::Usage("/mail claim <id:int>".to_owned());
+            };
+            let Ok(id) = raw_id.parse::<u64>() else {
+                let message = format!("{MAIL_PREFIX} Invalid mail id.");
+                sink.send_message(&message);
+                return CommandResult::Error(message);
+            };
+            let attachments = match service.unclaimed_attachments(player, id) {
+                Ok(attachments) => attachments,
+                Err(err) => {
+                    let message = format!("{MAIL_PREFIX} {err}");
+                    sink.send_message(&message);
+                    return CommandResult::Error(message);
+                }
+            };
+            if attachments.is_empty() {
+                let message = format!("{MAIL_PREFIX} Mail #{id} has no unclaimed attachments.");
+                sink.send_message(&message);
+                return CommandResult::Error(message);
+            }
+            let mut claimed_lines = Vec::new();
+            let mut errors = Vec::new();
+            for attachment in attachments {
+                match service.begin_claim(player, id, attachment.id) {
+                    Ok(claimed) => {
+                        match deliver_claimed_attachment(service, server, player, &claimed) {
+                            Ok(line) => claimed_lines.push(line),
+                            Err(err) => errors.push(err.to_string()),
+                        }
+                    }
+                    Err(err) => errors.push(err.to_string()),
+                }
+            }
+            if claimed_lines.is_empty() {
+                let message = format!("{MAIL_PREFIX} {}", errors.join("; "));
+                sink.send_message(&message);
+                return CommandResult::Error(message);
+            }
+            let message = format!(
+                "{MAIL_PREFIX} Claimed {} attachment(s) from mail #{id}: {}{}",
+                claimed_lines.len(),
+                claimed_lines.join(", "),
+                if errors.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({} failed: {})", errors.len(), errors.join("; "))
+                }
+            );
+            sink.send_message(&message);
+            CommandResult::Ok(Some(message))
+        }
+        "search" => {
+            if ctx.args.len() < 2 {
+                return CommandResult::Usage("/mail search <query:greedy>".to_owned());
+            }
+            let query = ctx.args[1..].join(" ");
+            let hits = service.search_inbox(player, &query, MailFilter::All);
+            if hits.is_empty() {
+                let message = format!("{MAIL_PREFIX} No mail matched '{query}'.");
+                sink.send_message(&message);
+                return CommandResult::Ok(Some(message));
+            }
+            let lines: Vec<String> = hits
+                .iter()
+                .take(10)
+                .map(|mail| {
+                    format!(
+                        "#{} [{}] {} {}",
+                        mail.id,
+                        if mail.read { "read" } else { "unread" },
+                        mail.from_name,
+                        mail.subject
+                    )
+                })
+                .collect();
+            let message = format!(
+                "{MAIL_PREFIX} Search '{}': {} result(s): {}",
+                query,
+                hits.len(),
+                lines.join(" | ")
+            );
+            sink.send_message(&message);
+            CommandResult::Ok(Some(message))
+        }
+        "unread" => {
+            let hits = service.search_inbox(player, "", MailFilter::Unread);
+            if hits.is_empty() {
+                let message = format!("{MAIL_PREFIX} No unread mail.");
+                sink.send_message(&message);
+                return CommandResult::Ok(Some(message));
+            }
+            let lines: Vec<String> = hits
+                .iter()
+                .take(10)
+                .map(|mail| format!("#{} {} {}", mail.id, mail.from_name, mail.subject))
+                .collect();
+            let message = format!(
+                "{MAIL_PREFIX} Unread ({}): {}",
+                hits.len(),
+                lines.join(" | ")
+            );
+            sink.send_message(&message);
+            CommandResult::Ok(Some(message))
+        }
+        "senditem" => {
+            let (Some(raw_target), Some(_)) = (ctx.args.get(1), ctx.args.get(2)) else {
+                let usage = "/mail senditem <player:word> <message:greedy>";
+                sink.send_message(usage);
+                return CommandResult::Usage(usage.to_owned());
+            };
+            let Some(target) = resolve_player(server, raw_target) else {
+                let message = format!("{MAIL_PREFIX} Player '{raw_target}' was not found.");
+                sink.send_message(&message);
+                return CommandResult::Error(message);
+            };
+            let body = ctx.args[2..].join(" ");
+            let mut taken: Option<ItemStack> = None;
+            let online = server.with_player(player, &mut |self_player| {
+                if let Some(item) = self_player.main_hand().cloned()
+                    && !item.is_empty()
+                    && self_player.set_main_hand(None).is_ok()
+                {
+                    taken = Some(item);
+                }
+            });
+            if !online {
+                let message = format!("{MAIL_PREFIX} {}", MailError::PlayerOffline);
+                sink.send_message(&message);
+                return CommandResult::Error(message);
+            }
+            let Some(item) = taken else {
+                let message = format!("{MAIL_PREFIX} Hold an item in your main hand to attach it.");
+                sink.send_message(&message);
+                return CommandResult::Error(message);
+            };
+            match service.send_mail_with_attachments(
+                player,
+                ctx.actor.name(),
+                target,
+                "Mail with item",
+                &body,
+                vec![AttachmentInput::Item(Box::new(item.clone()))],
+            ) {
+                Ok(mail) => {
+                    let message = format!(
+                        "{MAIL_PREFIX} Sent mail #{} with item attachment to {raw_target}.",
+                        mail.id
+                    );
+                    sink.send_message(&message);
+                    CommandResult::Ok(Some(message))
+                }
+                Err(err) => {
+                    let _ = server.with_player(player, &mut |self_player| {
+                        let _ = self_player
+                            .inventory_mut()
+                            .add_item(item.clone(), item.max_stack_size());
+                    });
+                    let message = format!("{MAIL_PREFIX} {err}");
+                    sink.send_message(&message);
+                    CommandResult::Error(message)
+                }
+            }
+        }
+        "sendmoney" => {
+            let (Some(raw_target), Some(raw_amount), Some(_)) =
+                (ctx.args.get(1), ctx.args.get(2), ctx.args.get(3))
+            else {
+                let usage = "/mail sendmoney <player:word> <amount:int> <message:greedy>";
+                sink.send_message(usage);
+                return CommandResult::Usage(usage.to_owned());
+            };
+            let Some(target) = resolve_player(server, raw_target) else {
+                let message = format!("{MAIL_PREFIX} Player '{raw_target}' was not found.");
+                sink.send_message(&message);
+                return CommandResult::Error(message);
+            };
+            let Ok(amount) = raw_amount.parse::<u64>() else {
+                let message = format!("{MAIL_PREFIX} {}", MailError::InvalidAttachment);
+                sink.send_message(&message);
+                return CommandResult::Error(message);
+            };
+            if amount == 0 {
+                let message = format!("{MAIL_PREFIX} {}", MailError::InvalidAttachment);
+                sink.send_message(&message);
+                return CommandResult::Error(message);
+            }
+            let Some(currency) = money_currency() else {
+                let message = format!("{MAIL_PREFIX} {}", MailError::EscrowUnavailable);
+                sink.send_message(&message);
+                return CommandResult::Error(message);
+            };
+            let begin = {
+                let Some(host) = server.escrow_host() else {
+                    let message = format!("{MAIL_PREFIX} {}", MailError::EscrowUnavailable);
+                    sink.send_message(&message);
+                    return CommandResult::Error(message);
+                };
+                host.begin_escrow(EscrowTx::new(player, target, amount, currency))
+            };
+            let tx_id = match begin {
+                Ok(tx_id) => tx_id,
+                Err(err) => {
+                    let message = format!("{MAIL_PREFIX} Escrow failed: {err}");
+                    sink.send_message(&message);
+                    return CommandResult::Error(message);
+                }
+            };
+            let body = ctx.args[3..].join(" ");
+            match service.send_mail_with_attachments(
+                player,
+                ctx.actor.name(),
+                target,
+                "Mail with coins",
+                &body,
+                vec![AttachmentInput::Money {
+                    amount,
+                    escrow_tx_id: Some(tx_id),
+                }],
+            ) {
+                Ok(mail) => {
+                    let message = format!(
+                        "{MAIL_PREFIX} Sent mail #{} with {amount} coin(s) to {raw_target}.",
+                        mail.id
+                    );
+                    sink.send_message(&message);
+                    CommandResult::Ok(Some(message))
+                }
+                Err(err) => {
+                    if let Some(host) = server.escrow_host() {
+                        let _ = host.cancel_escrow(tx_id);
+                    }
+                    let message = format!("{MAIL_PREFIX} {err}");
+                    sink.send_message(&message);
+                    CommandResult::Error(message)
+                }
+            }
+        }
+        "sendgroup" => {
+            if let Some(player_id) = ctx.actor.player_id()
+                && !server
+                    .permissions()
+                    .has_permission(player_id, ADMIN_PERMISSION)
+            {
+                let message =
+                    format!("{MAIL_PREFIX} You do not have permission to send to a group.");
+                sink.send_message(&message);
+                return CommandResult::Denied(message);
+            }
+            let (Some(group_token), Some(_)) = (ctx.args.get(1), ctx.args.get(2)) else {
+                let usage = "/mail sendgroup <group|permission> <message:greedy>";
+                sink.send_message(usage);
+                return CommandResult::Usage(usage.to_owned());
+            };
+            let config = service.config();
+            let permission_node = config
+                .groups
+                .get(group_token)
+                .cloned()
+                .unwrap_or_else(|| group_token.clone());
+            let body = ctx.args[2..].join(" ");
+            if body.trim().is_empty() {
+                let message = format!("{MAIL_PREFIX} {}", MailError::EmptyBody);
+                sink.send_message(&message);
+                return CommandResult::Error(message);
+            }
+            let mut candidates: BTreeSet<PlayerId> = service.known_players().into_iter().collect();
+            candidates.extend(server.online_player_ids());
+            let recipients: Vec<PlayerId> = candidates
+                .into_iter()
+                .filter(|id| server.permissions().has_permission(*id, &permission_node))
+                .collect();
+            let from = ctx.actor.player_id();
+            match service.send_all(
+                from,
+                ctx.actor.name(),
+                &format!("Group mail: {group_token}"),
+                &body,
+                &recipients,
+            ) {
+                Ok(count) => {
+                    let message = format!(
+                        "{MAIL_PREFIX} Sent mail to {count} player(s) in group '{group_token}'."
+                    );
                     sink.send_message(&message);
                     CommandResult::Ok(Some(message))
                 }
@@ -1414,6 +2358,7 @@ impl Plugin for SunriseMailPlugin {
         }
         register_commands(ctx, Arc::clone(&self.service))?;
         register_events(ctx, Arc::clone(&self.service));
+        let mut tasks = self.tasks.lock().unwrap_or_else(PoisonError::into_inner);
         if config.announcements_enabled {
             let owner = ctx.folia_owner();
             let service = Arc::clone(&self.service);
@@ -1429,20 +2374,31 @@ impl Plugin for SunriseMailPlugin {
                     }
                 }),
             )?;
-            *self.task.lock().unwrap_or_else(PoisonError::into_inner) = Some(id);
+            tasks.push(id);
         }
+        {
+            let owner = ctx.folia_owner();
+            let service = Arc::clone(&self.service);
+            let period = EXPIRY_INTERVAL_TICKS;
+            let id = ctx.server().global_scheduler_mut().run_at_fixed_rate(
+                &owner,
+                period,
+                period,
+                Box::new(move |server, _handle| {
+                    let _ = handle_expired_mail(&service, server);
+                }),
+            )?;
+            tasks.push(id);
+        }
+        drop(tasks);
         ctx.register_service(Arc::clone(&self.service))?;
         ctx.logger().info(PLUGIN_NAME, "enabled");
         Ok(())
     }
 
     fn on_disable(&mut self, ctx: &mut PluginContext<'_>) -> SdkResult<()> {
-        let task = self
-            .task
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        if let Some(id) = task {
+        let tasks = std::mem::take(&mut *self.tasks.lock().unwrap_or_else(PoisonError::into_inner));
+        for id in tasks {
             let owner = ctx.folia_owner();
             let _ = ctx.server().global_scheduler_mut().cancel(&owner, id);
         }
@@ -1551,6 +2507,10 @@ mod tests {
     #[test]
     fn reply_pagination_delete_and_send_all() {
         let service = MailService::new();
+        service.replace_config(MailConfig {
+            send_cooldown_ms: 0,
+            ..MailConfig::default()
+        });
         let alice = PlayerId::new(1);
         let bob = PlayerId::new(2);
         let carol = PlayerId::new(3);
@@ -1616,9 +2576,132 @@ mod tests {
         let config = MailConfig {
             announcements_enabled: false,
             announcement_interval_ticks: 40,
+            ..MailConfig::default()
         };
         ok(save_config(&store, &config));
         assert_eq!(ok(load_config(&store)), config);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn attachments_are_claimed_once_and_crash_safe() {
+        let dir = std::env::temp_dir().join(format!("sunrise-mail-attach-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        ok(std::fs::create_dir_all(&dir));
+        let service = MailService::new();
+        service.set_data_dir(dir.clone());
+        let alice = PlayerId::new(1);
+        let bob = PlayerId::new(2);
+        let item = ok(ItemStack::new(
+            sunrise_plugin_sdk::item::MaterialId::DIAMOND,
+            3,
+        ));
+        let mail = ok(service.send_mail_with_attachments(
+            alice,
+            "Alice",
+            bob,
+            "Loot",
+            "Here you go",
+            vec![
+                AttachmentInput::Item(Box::new(item)),
+                AttachmentInput::Money {
+                    amount: 500,
+                    escrow_tx_id: Some(77),
+                },
+            ],
+        ));
+        assert_eq!(mail.attachments.len(), 2);
+        let attachment_id = mail.attachments[0].id;
+        let claimed = ok(service.begin_claim(bob, mail.id, attachment_id));
+        assert_eq!(claimed.escrow_tx_id, None);
+        assert_eq!(
+            service.begin_claim(bob, mail.id, attachment_id),
+            Err(MailError::AttachmentAlreadyClaimed)
+        );
+        ok(service.rollback_claim(bob, mail.id, attachment_id));
+        let claimed_again = ok(service.begin_claim(bob, mail.id, attachment_id));
+        ok(service.finalize_claim(bob, mail.id, claimed_again.id));
+        assert_eq!(
+            service.begin_claim(bob, mail.id, attachment_id),
+            Err(MailError::AttachmentAlreadyClaimed)
+        );
+        ok(service.persist_state());
+
+        let restarted = MailService::new();
+        restarted.set_data_dir(dir.clone());
+        assert!(ok(restarted.load_state()));
+        let inbox = restarted.inbox(bob);
+        assert_eq!(inbox.len(), 1);
+        assert_eq!(inbox[0].attachment_count, 2);
+        assert_eq!(inbox[0].unclaimed_attachments, 1);
+        let money = restarted.search_inbox(bob, "", MailFilter::WithAttachments);
+        assert_eq!(money.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn expiry_purges_mail_and_returns_unclaimed_attachments() {
+        let now = Arc::new(AtomicU64::new(1_000));
+        let clock_now = Arc::clone(&now);
+        let service = MailService::with_clock(Arc::new(move || clock_now.load(Ordering::SeqCst)));
+        service.replace_config(MailConfig {
+            mail_ttl_ms: 5_000,
+            send_cooldown_ms: 0,
+            ..MailConfig::default()
+        });
+        let alice = PlayerId::new(1);
+        let bob = PlayerId::new(2);
+        let item = ok(ItemStack::new(
+            sunrise_plugin_sdk::item::MaterialId::STONE,
+            16,
+        ));
+        ok(service.send_mail_with_attachments(
+            alice,
+            "Alice",
+            bob,
+            "Expiring",
+            "body",
+            vec![AttachmentInput::Item(Box::new(item))],
+        ));
+        assert!(service.purge_expired(2_000).is_empty());
+        now.store(6_000, Ordering::SeqCst);
+        let expired = service.purge_expired(6_000);
+        assert_eq!(expired.len(), 1);
+        assert_eq!(expired[0].from, alice);
+        assert_eq!(expired[0].attachments.len(), 1);
+        assert!(service.inbox(bob).is_empty());
+        assert_eq!(service.panel_snapshot().mail_expired, 1);
+    }
+
+    #[test]
+    fn search_unread_filter_and_rate_limit() {
+        let now = Arc::new(AtomicU64::new(10_000));
+        let clock_now = Arc::clone(&now);
+        let service = MailService::with_clock(Arc::new(move || clock_now.load(Ordering::SeqCst)));
+        let alice = PlayerId::new(1);
+        let bob = PlayerId::new(2);
+        let first = ok(service.send_mail(alice, "Alice", bob, "Dragon raid", "bring potions"));
+        assert_eq!(
+            service.send_mail(alice, "Alice", bob, "Second", "spam"),
+            Err(MailError::RateLimited { wait_ms: 1_000 })
+        );
+        now.store(11_000, Ordering::SeqCst);
+        let second = ok(service.send_mail(alice, "Alice", bob, "Market", "selling sword"));
+        ok(service.read_mail(bob, first.id));
+        assert_eq!(
+            service.search_inbox(bob, "dragon", MailFilter::All).len(),
+            1
+        );
+        assert_eq!(service.search_inbox(bob, "sword", MailFilter::All).len(), 1);
+        assert_eq!(service.search_inbox(bob, "alice", MailFilter::All).len(), 2);
+        assert_eq!(service.search_inbox(bob, "", MailFilter::Unread).len(), 1);
+        assert_eq!(
+            service.search_inbox(bob, "", MailFilter::Read)[0].id,
+            first.id
+        );
+        assert_eq!(second.subject, "Market");
+        assert_eq!(
+            service.inbox_filtered(bob, 1, 1, "", MailFilter::All).total,
+            2
+        );
     }
 }

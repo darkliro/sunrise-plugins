@@ -10,7 +10,7 @@ the Sunrise SDK.
 
 ## Overview
 
-Clans with create and disband, Leader/Officer/Member roles, invites, kick, promote/demote, leadership transfer, clan chat, allies and rivals, tags, homes, stats, and a shared bank with crash-safe atomic persistence and configurable limits.
+Clans with create and disband, Leader/Officer/Member roles and configurable rank permissions, invites, kick, promote/demote, leadership transfer, clan chat (`/clan chat` and `/c`), allies/rivals, friendly-fire toggle, tags, homes, kills/deaths/KDR and clan leveling, a leaderboard, PAPI placeholders (`%clan_tag%`, `%clan_name%`, `%clan_role%`), and a shared bank with crash-safe atomic persistence.
 
 ## Building and testing
 

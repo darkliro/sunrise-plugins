@@ -5,7 +5,7 @@ Offline player mail inbox with send, read and clear plus periodic server announc
 
 ## Features
 
-- Offline player mail send, read, clear and inbox listing\n- Per-recipient inbox limits and unread tracking\n- Periodic scheduled server announcements\n- Admin panel snapshot JSON
+- Offline player mail send, read, clear and paginated inbox\n- Search, unread and attachment filters\n- Item and Vault escrow money attachments with atomic anti-dupe claims\n- Automatic mail expiration and anti-spam rate limiting\n- Group/permission broadcast via /mail sendgroup\n- Per-recipient inbox limits and unread tracking\n- Periodic scheduled server announcements\n- Admin panel snapshot JSON
 
 ## Requirements
 

@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use sunrise_plugin_sdk::admin_panel::{PanelDescriptor, PanelWidget};
@@ -13,10 +14,15 @@ use sunrise_plugin_sdk::command::{ArgSpec, CommandContext, CommandSpec};
 use sunrise_plugin_sdk::component::Component;
 use sunrise_plugin_sdk::config::ConfigStore;
 use sunrise_plugin_sdk::error::SdkResult;
+use sunrise_plugin_sdk::event::{Cancellable, EventPriority};
+use sunrise_plugin_sdk::events::entity::EntityDamageByEntityEvent;
+use sunrise_plugin_sdk::events::player::PlayerDeathEvent;
 use sunrise_plugin_sdk::identity::{PlayerId, WorldId};
 use sunrise_plugin_sdk::plugin::{ApiVersion, CommandResult, PluginMeta};
 use sunrise_plugin_sdk::prelude::{Plugin, PluginContext};
 use sunrise_plugin_sdk::spatial::Location;
+
+pub mod placeholders;
 
 pub const PLUGIN_NAME: &str = "sunrise-clans";
 pub const COMMAND_NAME: &str = "clan";
@@ -28,9 +34,36 @@ const MAX_CLAN_NAME_LEN: usize = 24;
 const MAX_CHAT_LEN: usize = 256;
 const MAX_RECENT: usize = 20;
 const MAX_BANK: u64 = 1_000_000_000_000;
+const KILL_XP: u64 = 100;
+const DEATH_XP: u64 = 10;
+const DEPOSIT_XP_DIVISOR: u64 = 10;
+const MAX_LEVEL_XP_STEP: u64 = 1_000_000;
+const ASSIST_WINDOW_MS: u64 = 10_000;
 
 mod storage;
 use crate::storage::{atomic_write, confined_read_path, confined_write_path};
+
+pub fn system_clock_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+fn default_rank_permissions() -> BTreeMap<String, Vec<String>> {
+    let all = vec![
+        "home".to_owned(),
+        "set_home".to_owned(),
+        "bank".to_owned(),
+        "invite".to_owned(),
+        "kick".to_owned(),
+    ];
+    let mut map = BTreeMap::new();
+    map.insert("leader".to_owned(), all.clone());
+    map.insert("officer".to_owned(), all);
+    map.insert("member".to_owned(), vec!["home".to_owned()]);
+    map
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -39,6 +72,9 @@ pub struct ClansConfig {
     pub max_members: usize,
     pub max_bank: u64,
     pub allow_home: bool,
+    pub default_friendly_fire: bool,
+    pub level_xp_step: u64,
+    pub rank_permissions: BTreeMap<String, Vec<String>>,
 }
 
 impl Default for ClansConfig {
@@ -48,6 +84,9 @@ impl Default for ClansConfig {
             max_members: 50,
             max_bank: MAX_BANK,
             allow_home: true,
+            default_friendly_fire: false,
+            level_xp_step: 1_000,
+            rank_permissions: default_rank_permissions(),
         }
     }
 }
@@ -58,7 +97,36 @@ impl ClansConfig {
         self.max_clans = self.max_clans.clamp(1, 100_000);
         self.max_members = self.max_members.clamp(1, 1_000);
         self.max_bank = self.max_bank.clamp(1, MAX_BANK);
+        self.level_xp_step = self.level_xp_step.clamp(100, MAX_LEVEL_XP_STEP);
+        if self.rank_permissions.is_empty() {
+            self.rank_permissions = default_rank_permissions();
+        }
+        for role in ["leader", "officer", "member"] {
+            self.rank_permissions.entry(role.to_owned()).or_default();
+        }
         self
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum RankAction {
+    Home,
+    SetHome,
+    Bank,
+    Invite,
+    Kick,
+}
+
+impl RankAction {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Home => "home",
+            Self::SetHome => "set_home",
+            Self::Bank => "bank",
+            Self::Invite => "invite",
+            Self::Kick => "kick",
+        }
     }
 }
 
@@ -237,6 +305,62 @@ pub struct ClanStats {
     pub chat_messages: u64,
     pub invites_sent: u64,
     pub members_kicked: u64,
+    pub kills: u64,
+    pub deaths: u64,
+}
+
+impl ClanStats {
+    #[must_use]
+    pub fn kdr(&self) -> f64 {
+        if self.deaths == 0 {
+            self.kills as f64
+        } else {
+            self.kills as f64 / self.deaths as f64
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PlayerStats {
+    pub kills: u64,
+    pub deaths: u64,
+}
+
+impl PlayerStats {
+    #[must_use]
+    pub fn kdr(&self) -> f64 {
+        if self.deaths == 0 {
+            self.kills as f64
+        } else {
+            self.kills as f64 / self.deaths as f64
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct ClanSummary {
+    pub name: String,
+    pub tag: String,
+    pub level: u32,
+    pub xp: u64,
+    pub bank: u64,
+    pub members: usize,
+    pub kills: u64,
+    pub deaths: u64,
+    pub kdr: f64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct ClanLeaderboardEntry {
+    pub name: String,
+    pub tag: String,
+    pub level: u32,
+    pub xp: u64,
+    pub bank: u64,
+    pub kills: u64,
+    pub deaths: u64,
+    pub kdr: f64,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -253,6 +377,16 @@ pub struct ClanView {
     pub home: Option<ClanHome>,
     #[serde(default)]
     pub stats: ClanStats,
+    #[serde(default)]
+    pub friendly_fire: bool,
+    #[serde(default = "default_level")]
+    pub level: u32,
+    #[serde(default)]
+    pub xp: u64,
+}
+
+fn default_level() -> u32 {
+    1
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -268,6 +402,12 @@ struct Clan {
     home: Option<ClanHome>,
     #[serde(default)]
     stats: ClanStats,
+    #[serde(default)]
+    friendly_fire: bool,
+    #[serde(default = "default_level")]
+    level: u32,
+    #[serde(default)]
+    xp: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -288,6 +428,12 @@ struct StoredClan {
     home: Option<ClanHome>,
     #[serde(default)]
     stats: ClanStats,
+    #[serde(default)]
+    friendly_fire: bool,
+    #[serde(default = "default_level")]
+    level: u32,
+    #[serde(default)]
+    xp: u64,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -304,6 +450,8 @@ struct StoredState {
     chat_messages: u64,
     #[serde(default)]
     total_deposits: u64,
+    #[serde(default)]
+    player_stats: BTreeMap<PlayerId, PlayerStats>,
 }
 
 impl Clan {
@@ -324,11 +472,14 @@ struct ServiceState {
     recent: VecDeque<String>,
     chat_messages: u64,
     total_deposits: u64,
+    player_stats: BTreeMap<PlayerId, PlayerStats>,
+    last_attacker: BTreeMap<PlayerId, (PlayerId, u64)>,
     revision: u64,
 }
 
 pub struct ClanService {
     state: Mutex<ServiceState>,
+    clock: Arc<dyn Fn() -> u64 + Send + Sync>,
     data_dir: Mutex<Option<PathBuf>>,
     write_lock: Arc<Mutex<()>>,
     last_written_revision: Arc<Mutex<u64>>,
@@ -337,6 +488,11 @@ pub struct ClanService {
 impl ClanService {
     #[must_use]
     pub fn new() -> Self {
+        Self::with_clock(Arc::new(system_clock_millis))
+    }
+
+    #[must_use]
+    pub fn with_clock(clock: Arc<dyn Fn() -> u64 + Send + Sync>) -> Self {
         Self {
             state: Mutex::new(ServiceState {
                 config: ClansConfig::default().normalized(),
@@ -346,12 +502,19 @@ impl ClanService {
                 recent: VecDeque::new(),
                 chat_messages: 0,
                 total_deposits: 0,
+                player_stats: BTreeMap::new(),
+                last_attacker: BTreeMap::new(),
                 revision: 0,
             }),
+            clock,
             data_dir: Mutex::new(None),
             write_lock: Arc::new(Mutex::new(())),
             last_written_revision: Arc::new(Mutex::new(0)),
         }
+    }
+
+    fn now(&self) -> u64 {
+        (self.clock)()
     }
 
     pub fn set_data_dir(&self, dir: PathBuf) {
@@ -397,6 +560,9 @@ impl ClanService {
                 tag: clan.tag.clone(),
                 home: clan.home.clone(),
                 stats: clan.stats.clone(),
+                friendly_fire: clan.friendly_fire,
+                level: clan.level,
+                xp: clan.xp,
             })
             .collect();
         Some((
@@ -409,6 +575,7 @@ impl ClanService {
                 recent: state.recent.iter().cloned().collect(),
                 chat_messages: state.chat_messages,
                 total_deposits: state.total_deposits,
+                player_stats: state.player_stats.clone(),
             },
         ))
     }
@@ -456,6 +623,9 @@ impl ClanService {
                 tag: entry.tag,
                 home: entry.home,
                 stats: entry.stats,
+                friendly_fire: entry.friendly_fire,
+                level: entry.level.max(1),
+                xp: entry.xp,
             };
             clans.insert(key, clan);
         }
@@ -471,6 +641,7 @@ impl ClanService {
         state.recent = stored.recent.into_iter().collect();
         state.chat_messages = stored.chat_messages;
         state.total_deposits = stored.total_deposits;
+        state.player_stats = stored.player_stats;
         state.revision = state.revision.saturating_add(1);
         Ok(true)
     }
@@ -549,6 +720,68 @@ impl ClanService {
         Ok(trimmed.to_ascii_lowercase())
     }
 
+    #[must_use]
+    pub fn player_role(&self, actor: PlayerId) -> Option<Role> {
+        let state = self.lock();
+        let key = state.player_clans.get(&actor)?;
+        let clan = state.clans.get(key)?;
+        Some(if clan.leader == actor {
+            Role::Leader
+        } else {
+            clan.members.get(&actor).copied().unwrap_or(Role::Member)
+        })
+    }
+
+    #[must_use]
+    pub fn has_rank_permission(&self, role: Role, action: RankAction) -> bool {
+        let state = self.lock();
+        state
+            .config
+            .rank_permissions
+            .get(role.as_str())
+            .is_some_and(|actions| actions.iter().any(|entry| entry == action.as_str()))
+    }
+
+    fn check_rank(
+        state: &ServiceState,
+        clan: &Clan,
+        actor: PlayerId,
+        action: RankAction,
+    ) -> Result<(), ClanError> {
+        let role = if clan.leader == actor {
+            Role::Leader
+        } else {
+            match clan.members.get(&actor) {
+                Some(role) => *role,
+                None => return Err(ClanError::TargetNotInClan),
+            }
+        };
+        let allowed = state
+            .config
+            .rank_permissions
+            .get(role.as_str())
+            .is_some_and(|actions| actions.iter().any(|entry| entry == action.as_str()));
+        if allowed {
+            Ok(())
+        } else {
+            Err(ClanError::NotOfficer)
+        }
+    }
+
+    fn award_xp(state: &mut ServiceState, key: &str, amount: u64) {
+        if amount == 0 {
+            return;
+        }
+        let step = state.config.level_xp_step.max(100);
+        let Some(clan) = state.clans.get_mut(key) else {
+            return;
+        };
+        clan.xp = clan.xp.saturating_add(amount);
+        clan.level = u32::try_from(clan.xp / step)
+            .unwrap_or(u32::MAX)
+            .saturating_add(1);
+    }
+
     pub fn create_clan(&self, leader: PlayerId, name: &str) -> Result<ClanView, ClanError> {
         let key = Self::normalize_name(name)?;
         let outcome = (|| {
@@ -573,6 +806,9 @@ impl ClanService {
                 tag: String::new(),
                 home: None,
                 stats: ClanStats::default(),
+                friendly_fire: state.config.default_friendly_fire,
+                level: 1,
+                xp: 0,
             };
             state.player_clans.insert(leader, key.clone());
             state.clans.insert(key.clone(), clan);
@@ -609,6 +845,9 @@ impl ClanService {
             tag: clan.tag.clone(),
             home: clan.home.clone(),
             stats: clan.stats.clone(),
+            friendly_fire: clan.friendly_fire,
+            level: clan.level,
+            xp: clan.xp,
         }
     }
 
@@ -693,13 +932,9 @@ impl ClanService {
             let Some(key) = state.player_clans.get(&actor).cloned() else {
                 return Err(ClanError::NotInClan);
             };
-            if !state
-                .clans
-                .get(&key)
-                .ok_or(ClanError::ClanNotFound)?
-                .is_officer(actor)
             {
-                return Err(ClanError::NotOfficer);
+                let clan = state.clans.get(&key).ok_or(ClanError::ClanNotFound)?;
+                Self::check_rank(&state, clan, actor, RankAction::Invite)?;
             }
             if state.player_clans.contains_key(&target) {
                 return Err(ClanError::AlreadyInClan);
@@ -816,17 +1051,11 @@ impl ClanService {
             let Some(key) = state.player_clans.get(&actor).cloned() else {
                 return Err(ClanError::NotInClan);
             };
-            let (leader, actor_is_officer, target_role) = {
+            let (leader, target_role) = {
                 let clan = state.clans.get(&key).ok_or(ClanError::ClanNotFound)?;
-                (
-                    clan.leader,
-                    clan.is_officer(actor),
-                    clan.members.get(&target).copied(),
-                )
+                Self::check_rank(&state, clan, actor, RankAction::Kick)?;
+                (clan.leader, clan.members.get(&target).copied())
             };
-            if !actor_is_officer {
-                return Err(ClanError::NotOfficer);
-            }
             let Some(target_role) = target_role else {
                 return Err(ClanError::TargetNotInClan);
             };
@@ -918,10 +1147,11 @@ impl ClanService {
                 return Err(ClanError::NotInClan);
             };
             let club_home = ClanHome::from_location(location);
-            let clan = state.clans.get_mut(&key).ok_or(ClanError::ClanNotFound)?;
-            if !clan.is_officer(actor) {
-                return Err(ClanError::NotOfficer);
+            {
+                let clan = state.clans.get(&key).ok_or(ClanError::ClanNotFound)?;
+                Self::check_rank(&state, clan, actor, RankAction::SetHome)?;
             }
+            let clan = state.clans.get_mut(&key).ok_or(ClanError::ClanNotFound)?;
             clan.home = Some(club_home);
             Self::record(&mut state, format!("home updated in {key}"));
             Ok(())
@@ -940,6 +1170,7 @@ impl ClanService {
             .cloned()
             .ok_or(ClanError::NotInClan)?;
         let clan = state.clans.get(&key).ok_or(ClanError::ClanNotFound)?;
+        Self::check_rank(&state, clan, actor, RankAction::Home)?;
         clan.home.clone().ok_or(ClanError::HomeNotSet)
     }
 
@@ -1122,6 +1353,8 @@ impl ClanService {
             clan.bank = next;
             clan.stats.deposits = clan.stats.deposits.saturating_add(amount);
             state.total_deposits = state.total_deposits.saturating_add(amount);
+            let deposit_xp = amount / DEPOSIT_XP_DIVISOR.max(1);
+            Self::award_xp(&mut state, &key, deposit_xp);
             Self::record(&mut state, format!("bank deposit in {key}: {amount}"));
             Ok(next)
         })();
@@ -1140,10 +1373,11 @@ impl ClanService {
             let Some(key) = state.player_clans.get(&actor).cloned() else {
                 return Err(ClanError::NotInClan);
             };
-            let clan = state.clans.get_mut(&key).ok_or(ClanError::ClanNotFound)?;
-            if !clan.is_officer(actor) {
-                return Err(ClanError::NotOfficer);
+            {
+                let clan = state.clans.get(&key).ok_or(ClanError::ClanNotFound)?;
+                Self::check_rank(&state, clan, actor, RankAction::Bank)?;
             }
+            let clan = state.clans.get_mut(&key).ok_or(ClanError::ClanNotFound)?;
             if clan.bank < amount {
                 return Err(ClanError::InsufficientBank);
             }
@@ -1157,6 +1391,190 @@ impl ClanService {
             self.persist_state_async();
         }
         outcome
+    }
+
+    pub fn set_friendly_fire(&self, actor: PlayerId, enabled: bool) -> Result<bool, ClanError> {
+        let outcome = (|| {
+            let mut state = self.lock();
+            let Some(key) = state.player_clans.get(&actor).cloned() else {
+                return Err(ClanError::NotInClan);
+            };
+            let leader = state.clans.get(&key).ok_or(ClanError::ClanNotFound)?.leader;
+            if leader != actor {
+                return Err(ClanError::NotLeader);
+            }
+            let clan = state.clans.get_mut(&key).ok_or(ClanError::ClanNotFound)?;
+            clan.friendly_fire = enabled;
+            Self::record(&mut state, format!("friendly fire in {key}: {enabled}"));
+            Ok(enabled)
+        })();
+        if outcome.is_ok() {
+            self.persist_state_async();
+        }
+        outcome
+    }
+
+    /// Returns whether `attacker` may damage `victim` under clan and alliance rules.
+    #[must_use]
+    pub fn can_damage(&self, attacker: PlayerId, victim: PlayerId) -> bool {
+        if attacker == victim {
+            return true;
+        }
+        let state = self.lock();
+        let Some(attacker_key) = state.player_clans.get(&attacker) else {
+            return true;
+        };
+        let Some(victim_key) = state.player_clans.get(&victim) else {
+            return true;
+        };
+        let (Some(attacker_clan), Some(victim_clan)) =
+            (state.clans.get(attacker_key), state.clans.get(victim_key))
+        else {
+            return true;
+        };
+        if attacker_key == victim_key {
+            return attacker_clan.friendly_fire;
+        }
+        let allied =
+            attacker_clan.allies.contains(victim_key) || victim_clan.allies.contains(attacker_key);
+        if allied {
+            attacker_clan.friendly_fire && victim_clan.friendly_fire
+        } else {
+            true
+        }
+    }
+
+    pub fn record_damage(&self, attacker: PlayerId, victim: PlayerId) {
+        if attacker == victim {
+            return;
+        }
+        let now = self.now();
+        let mut state = self.lock();
+        state.last_attacker.insert(victim, (attacker, now));
+    }
+
+    fn apply_kill_locked(state: &mut ServiceState, killer: PlayerId, victim: PlayerId) {
+        if killer == victim {
+            return;
+        }
+        {
+            let entry = state.player_stats.entry(killer).or_default();
+            entry.kills = entry.kills.saturating_add(1);
+        }
+        {
+            let entry = state.player_stats.entry(victim).or_default();
+            entry.deaths = entry.deaths.saturating_add(1);
+        }
+        if let Some(killer_clan) = state.player_clans.get(&killer).cloned() {
+            if let Some(clan) = state.clans.get_mut(&killer_clan) {
+                clan.stats.kills = clan.stats.kills.saturating_add(1);
+            }
+            Self::award_xp(state, &killer_clan, KILL_XP);
+        }
+        if let Some(victim_clan) = state.player_clans.get(&victim).cloned() {
+            if let Some(clan) = state.clans.get_mut(&victim_clan) {
+                clan.stats.deaths = clan.stats.deaths.saturating_add(1);
+            }
+            Self::award_xp(state, &victim_clan, DEATH_XP);
+        }
+        Self::record(state, format!("pvp kill: {killer} eliminated {victim}"));
+    }
+
+    pub fn record_kill(&self, killer: PlayerId, victim: PlayerId) -> bool {
+        if killer == victim {
+            return false;
+        }
+        let mut state = self.lock();
+        let has_attacker_clan = state.player_clans.contains_key(&killer);
+        let has_victim_clan = state.player_clans.contains_key(&victim);
+        if !has_attacker_clan && !has_victim_clan {
+            return false;
+        }
+        Self::apply_kill_locked(&mut state, killer, victim);
+        drop(state);
+        self.persist_state_async();
+        true
+    }
+
+    pub fn record_death(&self, victim: PlayerId) -> bool {
+        let now = self.now();
+        let killer = {
+            let state = self.lock();
+            state.last_attacker.get(&victim).and_then(|(attacker, at)| {
+                (now.saturating_sub(*at) <= ASSIST_WINDOW_MS).then_some(*attacker)
+            })
+        };
+        let Some(killer) = killer else {
+            return false;
+        };
+        {
+            let mut state = self.lock();
+            state.last_attacker.remove(&victim);
+            let has_attacker_clan = state.player_clans.contains_key(&killer);
+            let has_victim_clan = state.player_clans.contains_key(&victim);
+            if !has_attacker_clan && !has_victim_clan {
+                return false;
+            }
+            Self::apply_kill_locked(&mut state, killer, victim);
+        }
+        self.persist_state_async();
+        true
+    }
+
+    #[must_use]
+    pub fn player_stats(&self, player: PlayerId) -> PlayerStats {
+        self.lock()
+            .player_stats
+            .get(&player)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    #[must_use]
+    pub fn player_clan_summary(&self, player: PlayerId) -> Option<ClanSummary> {
+        let state = self.lock();
+        let key = state.player_clans.get(&player)?;
+        let clan = state.clans.get(key)?;
+        Some(ClanSummary {
+            name: key.clone(),
+            tag: clan.tag.clone(),
+            level: clan.level,
+            xp: clan.xp,
+            bank: clan.bank,
+            members: clan.members.len(),
+            kills: clan.stats.kills,
+            deaths: clan.stats.deaths,
+            kdr: clan.stats.kdr(),
+        })
+    }
+
+    #[must_use]
+    pub fn leaderboard(&self, limit: usize) -> Vec<ClanLeaderboardEntry> {
+        let state = self.lock();
+        let mut entries: Vec<ClanLeaderboardEntry> = state
+            .clans
+            .iter()
+            .map(|(name, clan)| ClanLeaderboardEntry {
+                name: name.clone(),
+                tag: clan.tag.clone(),
+                level: clan.level,
+                xp: clan.xp,
+                bank: clan.bank,
+                kills: clan.stats.kills,
+                deaths: clan.stats.deaths,
+                kdr: clan.stats.kdr(),
+            })
+            .collect();
+        entries.sort_by(|a, b| {
+            b.level
+                .cmp(&a.level)
+                .then_with(|| b.xp.cmp(&a.xp))
+                .then_with(|| b.kills.cmp(&a.kills))
+                .then_with(|| b.bank.cmp(&a.bank))
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        entries.truncate(limit.max(1));
+        entries
     }
 
     #[must_use]
@@ -1282,6 +1700,7 @@ impl Default for SunriseClansPlugin {
 }
 
 fn register_commands(ctx: &mut PluginContext<'_>, service: Arc<ClanService>) -> SdkResult<()> {
+    let command_service = Arc::clone(&service);
     ctx.register_command(
         CommandSpec::new(COMMAND_NAME)
             .description("Clan management, chat, diplomacy and bank commands")
@@ -1371,9 +1790,48 @@ fn register_commands(ctx: &mut PluginContext<'_>, service: Arc<ClanService>) -> 
             .subcommand(CommandSpec::new("sethome"))
             .subcommand(CommandSpec::new("home"))
             .subcommand(CommandSpec::new("stats"))
+            .subcommand(
+                CommandSpec::new("friendlyfire")
+                    .arg(ArgSpec::required("state").with_type(ArgumentType::Word)),
+            )
+            .subcommand(CommandSpec::new("top").arg(
+                ArgSpec::optional("count").with_type(ArgumentType::Integer { min: 1, max: 50 }),
+            ))
+            .subcommand(CommandSpec::new("leaderboard"))
+            .subcommand(CommandSpec::new("kdr"))
             .subcommand(CommandSpec::new("reload")),
         Box::new(move |command_ctx, server, sink| {
-            handle_clan_command(&service, command_ctx, server, sink)
+            handle_clan_command(&command_service, command_ctx, server, sink)
+        }),
+    )?;
+    let chat_service = Arc::clone(&service);
+    ctx.register_command(
+        CommandSpec::new("c")
+            .description("Send a message to your clan chat")
+            .usage("/c <message:greedy>")
+            .arg(ArgSpec::required("message").with_type(ArgumentType::GreedyString)),
+        Box::new(move |command_ctx, server, sink| {
+            let Some(player) = command_ctx.actor.player_id() else {
+                let message = format!("{CLAN_PREFIX} Player-only command.");
+                sink.send_message(&message);
+                return CommandResult::Error(message);
+            };
+            let text = command_ctx.args.join(" ");
+            match chat_service.send_clan_chat(player, command_ctx.actor.name(), &text) {
+                Ok((line, recipients)) => {
+                    for member in recipients {
+                        let _ = server.with_player(member, &mut |target| {
+                            target.send_component(&Component::text(line.clone()));
+                        });
+                    }
+                    CommandResult::Ok(None)
+                }
+                Err(err) => {
+                    let message = format!("{CLAN_PREFIX} {err}");
+                    sink.send_message(&message);
+                    CommandResult::Error(message)
+                }
+            }
         }),
     )?;
     Ok(())
@@ -1395,7 +1853,7 @@ fn handle_clan_command(
     sink: &mut dyn sunrise_plugin_sdk::actor::MessageSink,
 ) -> CommandResult {
     let Some(sub) = ctx.args.first().map(String::as_str) else {
-        let usage = "[Clans] Usage: /clan <create|disband|add|invite|accept|decline|kick|role|promote|demote|transfer|tag|sethome|home|stats|chat|ally|rival|neutral|bank|deposit|withdraw|reload>";
+        let usage = "[Clans] Usage: /clan <create|disband|add|invite|accept|decline|kick|role|promote|demote|transfer|tag|sethome|home|stats|friendlyfire|top|leaderboard|kdr|chat|ally|rival|neutral|bank|deposit|withdraw|reload>";
         sink.send_message(usage);
         return CommandResult::Usage(usage.to_owned());
     };
@@ -1617,6 +2075,67 @@ fn handle_clan_command(
             },
             None => reply(sink, Err(ClanError::NotInClan)),
         },
+        "friendlyfire" => {
+            let Some(state_token) = ctx.args.get(1) else {
+                return CommandResult::Usage("/clan friendlyfire <on|off>".to_owned());
+            };
+            let enabled = match state_token.to_ascii_lowercase().as_str() {
+                "on" | "true" | "enable" | "enabled" => true,
+                "off" | "false" | "disable" | "disabled" => false,
+                _ => return CommandResult::Usage("/clan friendlyfire <on|off>".to_owned()),
+            };
+            reply(
+                sink,
+                service.set_friendly_fire(player, enabled).map(|state| {
+                    format!("Friendly fire is now {}.", if state { "on" } else { "off" })
+                }),
+            )
+        }
+        "top" | "leaderboard" => {
+            let limit = ctx
+                .args
+                .get(1)
+                .and_then(|raw| raw.parse::<usize>().ok())
+                .unwrap_or(5)
+                .clamp(1, 50);
+            let entries = service.leaderboard(limit);
+            if entries.is_empty() {
+                return reply(sink, Ok("Leaderboard is empty.".to_owned()));
+            }
+            let rendered: Vec<String> = entries
+                .iter()
+                .enumerate()
+                .map(|(index, entry)| {
+                    format!(
+                        "#{} {} [{}] lvl={} xp={} kdr={:.2} bank={}",
+                        index + 1,
+                        entry.name,
+                        if entry.tag.is_empty() {
+                            "-"
+                        } else {
+                            &entry.tag
+                        },
+                        entry.level,
+                        entry.xp,
+                        entry.kdr,
+                        entry.bank
+                    )
+                })
+                .collect();
+            reply(sink, Ok(format!("Leaderboard: {}", rendered.join(" | "))))
+        }
+        "kdr" => {
+            let stats = service.player_stats(player);
+            reply(
+                sink,
+                Ok(format!(
+                    "Your KDR: {:.2} (kills={}, deaths={})",
+                    stats.kdr(),
+                    stats.kills,
+                    stats.deaths
+                )),
+            )
+        }
         "reload" => {
             let store =
                 sunrise_plugin_sdk::config::ScopedConfigStore::new(server.config(), PLUGIN_NAME);
@@ -1707,6 +2226,40 @@ fn handle_clan_command(
     }
 }
 
+fn register_events(ctx: &mut PluginContext<'_>, service: Arc<ClanService>) {
+    let damage_service = Arc::clone(&service);
+    ctx.subscribe_cancellable::<EntityDamageByEntityEvent>(
+        EventPriority::High,
+        false,
+        move |event, server| {
+            if event.cancelled {
+                return;
+            }
+            let (Some(attacker), Some(victim)) = (
+                server.player_by_entity(event.damager_id),
+                server.player_by_entity(event.entity_id),
+            ) else {
+                return;
+            };
+            if attacker == victim {
+                return;
+            }
+            if !damage_service.can_damage(attacker, victim) {
+                event.set_cancelled(true);
+                return;
+            }
+            damage_service.record_damage(attacker, victim);
+        },
+    );
+    let death_service = Arc::clone(&service);
+    ctx.subscribe::<PlayerDeathEvent>(EventPriority::Monitor, move |event, _server| {
+        if event.cancelled {
+            return;
+        }
+        death_service.record_death(event.player);
+    });
+}
+
 impl Plugin for SunriseClansPlugin {
     fn meta(&self) -> &PluginMeta {
         &self.meta
@@ -1737,12 +2290,15 @@ impl Plugin for SunriseClansPlugin {
                 .warn(PLUGIN_NAME, &format!("failed to load state: {err}"));
         }
         register_commands(ctx, Arc::clone(&self.service))?;
+        register_events(ctx, Arc::clone(&self.service));
+        let _ = placeholders::install_papi_expansion(ctx.server(), Arc::clone(&self.service));
         ctx.register_service(Arc::clone(&self.service))?;
         ctx.logger().info(PLUGIN_NAME, "enabled");
         Ok(())
     }
 
     fn on_disable(&mut self, ctx: &mut PluginContext<'_>) -> SdkResult<()> {
+        let _ = placeholders::unregister_papi_expansion(ctx.server());
         let persist_result = {
             let store = ctx.config();
             self.service.persist_config(&store)
@@ -1945,6 +2501,128 @@ mod tests {
             vec!["restart_clan".to_owned()]
         );
         assert_eq!(restarted.clan_of(member).as_deref(), Some("restart_clan"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rank_permissions_gate_home_bank_invite_and_kick() {
+        let service = ClanService::new();
+        let leader = PlayerId::new(1);
+        let member = PlayerId::new(2);
+        let outsider = PlayerId::new(3);
+        ok(service.create_clan(leader, "ranks"));
+        ok(service.invite(leader, member));
+        ok(service.accept_invite(member, None));
+        assert_eq!(service.invite(member, outsider), Err(ClanError::NotOfficer));
+        assert_eq!(
+            service.set_home(
+                member,
+                &Location::new(ok(WorldId::new("overworld")), 0.0, 64.0, 0.0, 0.0, 0.0)
+            ),
+            Err(ClanError::NotOfficer)
+        );
+        ok(service.deposit(member, 50));
+        assert_eq!(service.withdraw(member, 10), Err(ClanError::NotOfficer));
+        ok(service.set_role(leader, member, Role::Officer));
+        assert_eq!(ok(service.withdraw(member, 10)), 40);
+        ok(service.invite(member, outsider));
+        ok(service.accept_invite(outsider, None));
+        assert_eq!(
+            service.kick(member, leader),
+            Err(ClanError::CannotKickLeader)
+        );
+        assert_eq!(service.kick(member, outsider), Ok("ranks".to_owned()));
+        ok(service.set_role(leader, member, Role::Member));
+
+        let mut perms = default_rank_permissions();
+        perms.insert(
+            "member".to_owned(),
+            vec!["home".to_owned(), "invite".to_owned()],
+        );
+        service.replace_config(ClansConfig {
+            rank_permissions: perms,
+            ..ClansConfig::default()
+        });
+        ok(service.invite(member, outsider));
+        assert_eq!(service.withdraw(member, 5), Err(ClanError::NotOfficer));
+    }
+
+    #[test]
+    fn friendly_fire_toggle_protects_clan_and_allies() {
+        let service = ClanService::new();
+        let a = PlayerId::new(1);
+        let a_member = PlayerId::new(2);
+        let b = PlayerId::new(3);
+        let b_member = PlayerId::new(4);
+        let stranger = PlayerId::new(5);
+        ok(service.create_clan(a, "alpha"));
+        ok(service.add_member(a, a_member));
+        ok(service.create_clan(b, "beta"));
+        ok(service.add_member(b, b_member));
+        assert!(!service.can_damage(a, a_member));
+        assert_eq!(
+            service.set_friendly_fire(a_member, true),
+            Err(ClanError::NotLeader)
+        );
+        ok(service.set_friendly_fire(a, true));
+        assert!(service.can_damage(a, a_member));
+        ok(service.set_relation(a, "beta", Relation::Ally));
+        assert!(!service.can_damage(a, b));
+        ok(service.set_friendly_fire(b, true));
+        assert!(service.can_damage(a, b));
+        assert!(service.can_damage(a, stranger));
+        assert!(service.can_damage(a, b_member));
+    }
+
+    #[test]
+    fn pvp_kills_levelling_leaderboard_and_persistence() {
+        let now = Arc::new(std::sync::atomic::AtomicU64::new(1_000));
+        let clock_now = Arc::clone(&now);
+        let service = ClanService::with_clock(Arc::new(move || {
+            clock_now.load(std::sync::atomic::Ordering::SeqCst)
+        }));
+        let a = PlayerId::new(1);
+        let b = PlayerId::new(2);
+        ok(service.create_clan(a, "alpha"));
+        ok(service.create_clan(b, "beta"));
+        ok(service.set_tag(a, "AAA"));
+        service.record_damage(a, b);
+        now.store(2_000, std::sync::atomic::Ordering::SeqCst);
+        assert!(service.record_death(b));
+        assert_eq!(service.player_stats(a).kills, 1);
+        assert_eq!(service.player_stats(b).deaths, 1);
+        assert_eq!(
+            ok(service.clan_info("alpha").ok_or("missing")).stats.kills,
+            1
+        );
+        assert_eq!(
+            ok(service.clan_info("beta").ok_or("missing")).stats.deaths,
+            1
+        );
+        let info = ok(service.clan_info("alpha").ok_or("missing"));
+        assert_eq!(info.xp, KILL_XP);
+        assert_eq!(info.level, 1);
+        ok(service.deposit(a, 10_000));
+        let info = ok(service.clan_info("alpha").ok_or("missing"));
+        assert_eq!(info.level, 2);
+        let board = service.leaderboard(10);
+        assert_eq!(board[0].name, "alpha");
+        assert_eq!(board[0].tag, "AAA");
+        assert_eq!(board[0].kills, 1);
+        assert!(board[0].kdr > 0.0);
+
+        let dir = std::env::temp_dir().join(format!("sunrise-clans-stats-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        ok(std::fs::create_dir_all(&dir));
+        service.set_data_dir(dir.clone());
+        ok(service.persist_state());
+        let restarted = ClanService::new();
+        restarted.set_data_dir(dir.clone());
+        assert!(ok(restarted.load_state()));
+        let info = ok(restarted.clan_info("alpha").ok_or("missing"));
+        assert_eq!(info.stats.kills, 1);
+        assert_eq!(info.xp, KILL_XP + 1_000);
+        assert_eq!(restarted.player_stats(a).kills, 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

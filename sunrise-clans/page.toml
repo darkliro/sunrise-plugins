@@ -5,7 +5,7 @@ Clans with create and disband, Leader/Officer/Member roles, clan chat, allies an
 
 ## Features
 
-- Create and disband clans with Leader/Officer/Member roles\n- Clan chat delivery to members\n- Ally, rival and neutral diplomacy\n- Shared clan bank deposits and withdrawals\n- Admin panel snapshot JSON
+- Create and disband clans with Leader/Officer/Member roles\n- Configurable rank permissions for home, bank, invite and kick\n- Clan chat via /clan chat and /c\n- Ally, rival and neutral diplomacy with friendly-fire toggle\n- KDR, clan leveling and leaderboard\n- PAPI placeholders and shared clan bank\n- Admin panel snapshot JSON
 
 ## Requirements
 
