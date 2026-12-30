@@ -1,0 +1,23 @@
+name = "Sunrise Discord"
+summary = "Bidirectional Discord chat bridge with join, leave, death and advancement alerts, a staff console channel and /discord link codes."
+description = """
+Bidirectional Discord chat bridge with join, leave, death and advancement alerts, a staff console channel and /discord link codes.
+
+## Features
+
+- Bidirectional chat bridge configuration with channel routing\n- Join, leave, death and advancement alert toggles\n- Staff console channel routing\n- /discord link code flow with expiring codes\n- Credentials loaded only from 0600 regular non-symlink files and always redacted
+
+## Requirements
+
+- Sunrise server with Plugin SDK 8.2 (API 0.2)
+"""
+authors = ["darkliro"]
+license = "PolyForm-Shield-1.0.0"
+homepage = "https://github.com/darkliro/sunrise-plugins"
+issues = "https://github.com/darkliro/sunrise-plugins/issues"
+icon = "icon.png"
+categories = ["chat", "management"]
+
+[[screenshots]]
+path = "page/overview.png"
+caption = "Sunrise Discord overview"
