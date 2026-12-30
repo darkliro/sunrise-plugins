@@ -3,25 +3,77 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sunrise_plugin_sdk::admin_panel::{PanelDescriptor, PanelWidget};
+use sunrise_plugin_sdk::brigadier::ArgumentType;
 use sunrise_plugin_sdk::command::{ArgSpec, CommandContext, CommandSpec};
 use sunrise_plugin_sdk::component::Component;
+use sunrise_plugin_sdk::config::ConfigStore;
 use sunrise_plugin_sdk::error::SdkResult;
+use sunrise_plugin_sdk::event::EventPriority;
+use sunrise_plugin_sdk::events::block::BlockBreakEvent;
+use sunrise_plugin_sdk::events::entity::EntityDamageByEntityEvent;
+use sunrise_plugin_sdk::events::inventory::CraftItemEvent;
+use sunrise_plugin_sdk::events::player::PlayerChangedWorldEvent;
 use sunrise_plugin_sdk::identity::PlayerId;
 use sunrise_plugin_sdk::plugin::{ApiVersion, CommandResult, PluginMeta};
-use sunrise_plugin_sdk::prelude::{Plugin, PluginContext};
+use sunrise_plugin_sdk::prelude::{Plugin, PluginContext, ServerContext};
+use sunrise_plugin_sdk::world_services::EconomyProvider;
 
 pub const PLUGIN_NAME: &str = "sunrise-quests";
+pub const ADMIN_PERMISSION: &str = "sunrise.quests.admin";
+pub const CONFIG_PATH: &str = "quests.toml";
+pub const STATE_FILE: &str = "quests-state.json";
+const STATE_VERSION: u32 = 1;
 pub const QUESTS_PREFIX: &str = "[Quests]";
 pub const DAY_MS: u64 = 86_400_000;
 pub const WEEK_MS: u64 = 7 * DAY_MS;
 pub const MAX_QUESTS: usize = 128;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+mod storage;
+use crate::storage::{atomic_write, confined_read_path, confined_write_path};
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct QuestsConfig {
+    pub quests: Vec<QuestDefinition>,
+    pub payout_enabled: bool,
+}
+
+impl Default for QuestsConfig {
+    fn default() -> Self {
+        Self {
+            quests: Vec::new(),
+            payout_enabled: true,
+        }
+    }
+}
+
+pub fn load_config(store: &dyn ConfigStore) -> SdkResult<QuestsConfig> {
+    match store.load_raw(CONFIG_PATH)? {
+        Some(raw) => toml::from_str::<QuestsConfig>(&raw).map_err(|err| {
+            sunrise_plugin_sdk::error::SdkError::ConfigError(format!(
+                "invalid {CONFIG_PATH}: {err}"
+            ))
+        }),
+        None => Ok(QuestsConfig::default()),
+    }
+}
+
+pub fn save_config(store: &dyn ConfigStore, config: &QuestsConfig) -> SdkResult<()> {
+    let raw = toml::to_string(config).map_err(|err| {
+        sunrise_plugin_sdk::error::SdkError::ConfigError(format!(
+            "failed to render {CONFIG_PATH}: {err}"
+        ))
+    })?;
+    store.save_raw(CONFIG_PATH, &raw)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum QuestPeriod {
     Daily,
@@ -34,6 +86,15 @@ impl QuestPeriod {
         match self {
             Self::Daily => "daily",
             Self::Weekly => "weekly",
+        }
+    }
+
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "daily" => Some(Self::Daily),
+            "weekly" => Some(Self::Weekly),
+            _ => None,
         }
     }
 
@@ -52,7 +113,7 @@ impl fmt::Display for QuestPeriod {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum QuestKind {
     Break,
@@ -71,9 +132,21 @@ impl QuestKind {
             Self::Visit => "visit",
         }
     }
+
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "break" => Some(Self::Break),
+            "kill" => Some(Self::Kill),
+            "craft" => Some(Self::Craft),
+            "visit" => Some(Self::Visit),
+            _ => None,
+        }
+    }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct QuestDefinition {
     pub id: String,
     pub name: String,
@@ -141,12 +214,50 @@ impl fmt::Display for QuestError {
 
 impl std::error::Error for QuestError {}
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+fn validate_definition(definition: &QuestDefinition) -> Result<(), QuestError> {
+    let valid_id = !definition.id.is_empty()
+        && definition.id.len() <= 32
+        && definition
+            .id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+    if !valid_id
+        || definition.name.trim().is_empty()
+        || definition.target.trim().is_empty()
+        || definition.amount == 0
+        || (definition.reward_coins == 0 && definition.reward_xp == 0)
+    {
+        return Err(QuestError::InvalidDefinition);
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct ProgressEntry {
     progress: u32,
     completed: bool,
     claimed: bool,
     period_index: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct StoredState {
+    #[serde(default)]
+    version: u32,
+    #[serde(default)]
+    quests: Vec<QuestDefinition>,
+    #[serde(default)]
+    progress: BTreeMap<PlayerId, BTreeMap<String, ProgressEntry>>,
+    #[serde(default)]
+    events_recorded: u64,
+    #[serde(default)]
+    completions: u64,
+    #[serde(default)]
+    claims: u64,
+    #[serde(default)]
+    coins_awarded: u64,
+    #[serde(default)]
+    xp_awarded: u64,
 }
 
 struct QuestsState {
@@ -157,11 +268,15 @@ struct QuestsState {
     claims: u64,
     coins_awarded: u64,
     xp_awarded: u64,
+    payout_enabled: bool,
     revision: u64,
 }
 
 pub struct QuestsService {
     state: Mutex<QuestsState>,
+    data_dir: Mutex<Option<PathBuf>>,
+    write_lock: Arc<Mutex<()>>,
+    last_written_revision: Arc<Mutex<u64>>,
     clock: Arc<dyn Fn() -> u64 + Send + Sync>,
 }
 
@@ -182,10 +297,18 @@ impl QuestsService {
                 claims: 0,
                 coins_awarded: 0,
                 xp_awarded: 0,
+                payout_enabled: true,
                 revision: 0,
             }),
+            data_dir: Mutex::new(None),
+            write_lock: Arc::new(Mutex::new(())),
+            last_written_revision: Arc::new(Mutex::new(0)),
             clock,
         }
+    }
+
+    pub fn set_data_dir(&self, dir: PathBuf) {
+        *self.data_dir.lock().unwrap_or_else(PoisonError::into_inner) = Some(dir);
     }
 
     fn lock(&self) -> MutexGuard<'_, QuestsState> {
@@ -196,30 +319,219 @@ impl QuestsService {
         (self.clock)()
     }
 
-    pub fn register_quest(&self, definition: QuestDefinition) -> Result<(), QuestError> {
-        let valid_id = !definition.id.is_empty()
-            && definition.id.len() <= 32
-            && definition
-                .id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
-        if !valid_id
-            || definition.target.trim().is_empty()
-            || definition.amount == 0
-            || (definition.reward_coins == 0 && definition.reward_xp == 0)
-        {
-            return Err(QuestError::InvalidDefinition);
+    #[must_use]
+    pub fn config(&self) -> QuestsConfig {
+        let state = self.lock();
+        QuestsConfig {
+            quests: state.quests.values().cloned().collect(),
+            payout_enabled: state.payout_enabled,
         }
-        let mut state = self.lock();
-        if state.quests.len() >= MAX_QUESTS {
+    }
+
+    pub fn apply_config(&self, config: QuestsConfig) -> Result<(), QuestError> {
+        for definition in &config.quests {
+            validate_definition(definition)?;
+        }
+        if config.quests.len() > MAX_QUESTS {
             return Err(QuestError::TooManyQuests);
         }
-        if state.quests.contains_key(&definition.id) {
-            return Err(QuestError::DuplicateQuest);
+        let mut state = self.lock();
+        state.payout_enabled = config.payout_enabled;
+        for definition in config.quests {
+            state.quests.insert(definition.id.clone(), definition);
         }
-        state.quests.insert(definition.id.clone(), definition);
         state.revision = state.revision.saturating_add(1);
         Ok(())
+    }
+
+    pub fn reload_config(&self, store: &dyn ConfigStore) -> SdkResult<QuestsConfig> {
+        let config = load_config(store)?;
+        self.apply_config(config.clone())
+            .map_err(|err| sunrise_plugin_sdk::error::SdkError::ConfigError(err.to_string()))?;
+        Ok(config)
+    }
+
+    pub fn persist_config(&self, store: &dyn ConfigStore) -> SdkResult<()> {
+        save_config(store, &self.config())
+    }
+
+    fn state_snapshot(&self) -> Option<(PathBuf, u64, StoredState)> {
+        let dir = self
+            .data_dir
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()?;
+        let state = self.lock();
+        Some((
+            dir,
+            state.revision,
+            StoredState {
+                version: STATE_VERSION,
+                quests: state.quests.values().cloned().collect(),
+                progress: state.progress.clone(),
+                events_recorded: state.events_recorded,
+                completions: state.completions,
+                claims: state.claims,
+                coins_awarded: state.coins_awarded,
+                xp_awarded: state.xp_awarded,
+            },
+        ))
+    }
+
+    /// Restores quest definitions, player progress and counters after a restart.
+    pub fn load_state(&self) -> Result<bool, String> {
+        let Some(dir) = self
+            .data_dir
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+        else {
+            return Ok(false);
+        };
+        let path = confined_read_path(&dir, Path::new(STATE_FILE))
+            .map_err(|err| format!("resolve {STATE_FILE}: {err}"))?;
+        if !path.exists() {
+            return Ok(false);
+        }
+        let bytes =
+            std::fs::read(&path).map_err(|err| format!("read {}: {err}", path.display()))?;
+        let stored: StoredState =
+            serde_json::from_slice(&bytes).map_err(|err| format!("parse {STATE_FILE}: {err}"))?;
+        if stored.version != STATE_VERSION {
+            return Err(format!(
+                "unsupported {STATE_FILE} version {} (expected {STATE_VERSION})",
+                stored.version
+            ));
+        }
+        let mut quests = BTreeMap::new();
+        for definition in stored.quests {
+            if validate_definition(&definition).is_ok() {
+                quests.insert(definition.id.clone(), definition);
+            }
+        }
+        let mut progress = BTreeMap::new();
+        for (player, entries) in stored.progress {
+            let filtered: BTreeMap<String, ProgressEntry> = entries
+                .into_iter()
+                .filter(|(id, _)| quests.contains_key(id))
+                .collect();
+            if !filtered.is_empty() {
+                progress.insert(player, filtered);
+            }
+        }
+        let mut state = self.lock();
+        state.quests = quests;
+        state.progress = progress;
+        state.events_recorded = stored.events_recorded;
+        state.completions = stored.completions;
+        state.claims = stored.claims;
+        state.coins_awarded = stored.coins_awarded;
+        state.xp_awarded = stored.xp_awarded;
+        state.revision = state.revision.saturating_add(1);
+        Ok(true)
+    }
+
+    /// Atomically persists quest state without holding the state mutex.
+    pub fn persist_state(&self) -> Result<(), String> {
+        let Some((dir, revision, stored)) = self.state_snapshot() else {
+            return Ok(());
+        };
+        let _guard = self
+            .write_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut last = self
+            .last_written_revision
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if revision < *last {
+            return Ok(());
+        }
+        let bytes =
+            serde_json::to_vec(&stored).map_err(|err| format!("serialize {STATE_FILE}: {err}"))?;
+        let path = confined_write_path(&dir, Path::new(STATE_FILE))
+            .map_err(|err| format!("resolve {STATE_FILE}: {err}"))?;
+        atomic_write(&path, &bytes).map_err(|err| format!("write {}: {err}", path.display()))?;
+        *last = revision;
+        Ok(())
+    }
+
+    /// Persists state on a background thread off the tick/event path.
+    pub fn persist_state_async(&self) {
+        let Some((dir, revision, stored)) = self.state_snapshot() else {
+            return;
+        };
+        let write_lock = Arc::clone(&self.write_lock);
+        let last_written = Arc::clone(&self.last_written_revision);
+        std::thread::spawn(move || {
+            let _guard = write_lock.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut last = last_written.lock().unwrap_or_else(PoisonError::into_inner);
+            if revision < *last {
+                return;
+            }
+            let Ok(bytes) = serde_json::to_vec(&stored) else {
+                return;
+            };
+            let Ok(path) = confined_write_path(&dir, Path::new(STATE_FILE)) else {
+                return;
+            };
+            if atomic_write(&path, &bytes).is_ok() {
+                *last = revision;
+            }
+        });
+    }
+
+    pub fn register_quest(&self, definition: QuestDefinition) -> Result<(), QuestError> {
+        validate_definition(&definition)?;
+        {
+            let mut state = self.lock();
+            if state.quests.len() >= MAX_QUESTS {
+                return Err(QuestError::TooManyQuests);
+            }
+            if state.quests.contains_key(&definition.id) {
+                return Err(QuestError::DuplicateQuest);
+            }
+            state.quests.insert(definition.id.clone(), definition);
+            state.revision = state.revision.saturating_add(1);
+        }
+        self.persist_state_async();
+        Ok(())
+    }
+
+    /// Removes a quest definition and all player progress for it.
+    pub fn remove_quest(&self, quest_id: &str) -> bool {
+        let removed = {
+            let mut state = self.lock();
+            let removed = state.quests.remove(quest_id).is_some();
+            if removed {
+                for entries in state.progress.values_mut() {
+                    entries.remove(quest_id);
+                }
+                state.progress.retain(|_, entries| !entries.is_empty());
+                state.revision = state.revision.saturating_add(1);
+            }
+            removed
+        };
+        if removed {
+            self.persist_state_async();
+        }
+        removed
+    }
+
+    /// Clears all quest progress for `player`, returning whether data existed.
+    pub fn reset_player(&self, player: PlayerId) -> bool {
+        let removed = {
+            let mut state = self.lock();
+            let removed = state.progress.remove(&player).is_some();
+            if removed {
+                state.revision = state.revision.saturating_add(1);
+            }
+            removed
+        };
+        if removed {
+            self.persist_state_async();
+        }
+        removed
     }
 
     fn synced_entry(
@@ -247,29 +559,35 @@ impl QuestsService {
         target: &str,
     ) -> Vec<PlayerQuestView> {
         let now_ms = self.now();
-        let mut state = self.lock();
-        let quests = state.quests.clone();
-        let mut entries = state.progress.remove(&player).unwrap_or_default();
-        let mut updated = Vec::new();
-        for quest in quests.values().filter(|quest| quest.matches(kind, target)) {
-            let existing = entries.get(&quest.id).cloned();
-            let mut entry = Self::synced_entry(quest, existing.as_ref(), now_ms);
-            if !entry.completed {
-                entry.progress = entry.progress.saturating_add(1).min(quest.amount);
-                if entry.progress >= quest.amount {
-                    entry.completed = true;
-                    state.completions = state.completions.saturating_add(1);
+        let updated = {
+            let mut state = self.lock();
+            let quests = state.quests.clone();
+            let mut entries = state.progress.remove(&player).unwrap_or_default();
+            let mut updated = Vec::new();
+            for quest in quests.values().filter(|quest| quest.matches(kind, target)) {
+                let existing = entries.get(&quest.id).cloned();
+                let mut entry = Self::synced_entry(quest, existing.as_ref(), now_ms);
+                if !entry.completed {
+                    entry.progress = entry.progress.saturating_add(1).min(quest.amount);
+                    if entry.progress >= quest.amount {
+                        entry.completed = true;
+                        state.completions = state.completions.saturating_add(1);
+                    }
                 }
+                entries.insert(quest.id.clone(), entry.clone());
+                updated.push(view_for(quest, &entry));
             }
-            entries.insert(quest.id.clone(), entry.clone());
-            updated.push(view_for(quest, &entry));
-        }
+            if !updated.is_empty() {
+                state.events_recorded = state.events_recorded.saturating_add(1);
+                state.revision = state.revision.saturating_add(1);
+            }
+            if !entries.is_empty() {
+                state.progress.insert(player, entries);
+            }
+            updated
+        };
         if !updated.is_empty() {
-            state.events_recorded = state.events_recorded.saturating_add(1);
-            state.revision = state.revision.saturating_add(1);
-        }
-        if !entries.is_empty() {
-            state.progress.insert(player, entries);
+            self.persist_state_async();
         }
         updated
     }
@@ -292,35 +610,39 @@ impl QuestsService {
 
     pub fn claim(&self, player: PlayerId, quest_id: &str) -> Result<ClaimReward, QuestError> {
         let now_ms = self.now();
-        let mut state = self.lock();
-        let quest = state
-            .quests
-            .get(quest_id)
-            .cloned()
-            .ok_or(QuestError::UnknownQuest)?;
-        let mut entries = state.progress.remove(&player).unwrap_or_default();
-        let existing = entries.get(quest_id).cloned();
-        let mut entry = Self::synced_entry(&quest, existing.as_ref(), now_ms);
-        if entry.claimed {
+        let reward = {
+            let mut state = self.lock();
+            let quest = state
+                .quests
+                .get(quest_id)
+                .cloned()
+                .ok_or(QuestError::UnknownQuest)?;
+            let mut entries = state.progress.remove(&player).unwrap_or_default();
+            let existing = entries.get(quest_id).cloned();
+            let mut entry = Self::synced_entry(&quest, existing.as_ref(), now_ms);
+            if entry.claimed {
+                state.progress.insert(player, entries);
+                return Err(QuestError::AlreadyClaimed);
+            }
+            if !entry.completed {
+                state.progress.insert(player, entries);
+                return Err(QuestError::NotCompleted);
+            }
+            entry.claimed = true;
+            entries.insert(quest_id.to_owned(), entry);
             state.progress.insert(player, entries);
-            return Err(QuestError::AlreadyClaimed);
-        }
-        if !entry.completed {
-            state.progress.insert(player, entries);
-            return Err(QuestError::NotCompleted);
-        }
-        entry.claimed = true;
-        entries.insert(quest_id.to_owned(), entry);
-        state.progress.insert(player, entries);
-        state.claims = state.claims.saturating_add(1);
-        state.coins_awarded = state.coins_awarded.saturating_add(quest.reward_coins);
-        state.xp_awarded = state.xp_awarded.saturating_add(quest.reward_xp);
-        state.revision = state.revision.saturating_add(1);
-        Ok(ClaimReward {
-            quest_id: quest.id,
-            coins: quest.reward_coins,
-            xp: quest.reward_xp,
-        })
+            state.claims = state.claims.saturating_add(1);
+            state.coins_awarded = state.coins_awarded.saturating_add(quest.reward_coins);
+            state.xp_awarded = state.xp_awarded.saturating_add(quest.reward_xp);
+            state.revision = state.revision.saturating_add(1);
+            ClaimReward {
+                quest_id: quest.id,
+                coins: quest.reward_coins,
+                xp: quest.reward_xp,
+            }
+        };
+        self.persist_state_async();
+        Ok(reward)
     }
 
     #[must_use]
@@ -474,9 +796,32 @@ impl Default for SunriseQuestsPlugin {
     }
 }
 
+fn apply_payout(
+    service: &QuestsService,
+    server: &mut dyn ServerContext,
+    player: PlayerId,
+    reward: &ClaimReward,
+) {
+    if !service.config().payout_enabled {
+        return;
+    }
+    if reward.coins > 0
+        && let Some(provider) = server.services().get::<Arc<dyn EconomyProvider>>()
+    {
+        let _ = provider.deposit(player, reward.coins as f64);
+    }
+    if reward.xp > 0 {
+        let xp = u32::try_from(reward.xp).unwrap_or(u32::MAX);
+        let _ = server.with_player(player, &mut |target| {
+            target.set_total_experience(target.total_experience().saturating_add(xp));
+        });
+    }
+}
+
 fn handle_quests_command(
     service: &QuestsService,
     ctx: &CommandContext<'_>,
+    server: &mut dyn ServerContext,
     sink: &mut dyn sunrise_plugin_sdk::actor::MessageSink,
 ) -> CommandResult {
     let Some(player) = ctx.actor.player_id() else {
@@ -518,6 +863,7 @@ fn handle_quests_command(
             };
             match service.claim(player, quest_id) {
                 Ok(reward) => {
+                    apply_payout(service, server, player, &reward);
                     let message = format!(
                         "{QUESTS_PREFIX} Claimed {}: {} coins and {} xp.",
                         reward.quest_id, reward.coins, reward.xp
@@ -540,29 +886,315 @@ fn handle_quests_command(
     }
 }
 
+fn resolve_player(
+    server: &dyn sunrise_plugin_sdk::prelude::ServerContext,
+    raw: &str,
+) -> Option<PlayerId> {
+    server
+        .player_by_name(raw)
+        .or_else(|| server.offline_player_by_name(raw).map(|player| player.id()))
+}
+
+fn handle_quests_admin_command(
+    service: &QuestsService,
+    ctx: &CommandContext<'_>,
+    server: &mut dyn sunrise_plugin_sdk::prelude::ServerContext,
+    sink: &mut dyn sunrise_plugin_sdk::actor::MessageSink,
+) -> CommandResult {
+    let Some(sub) = ctx.args.first().map(String::as_str) else {
+        let usage = format!("{QUESTS_PREFIX} Usage: /questsadmin <reload|add|remove|reset|status>");
+        sink.send_message(&usage);
+        return CommandResult::Usage(usage);
+    };
+    match sub {
+        "reload" => {
+            let store =
+                sunrise_plugin_sdk::config::ScopedConfigStore::new(server.config(), PLUGIN_NAME);
+            match service.reload_config(&store) {
+                Ok(config) => {
+                    let message = format!(
+                        "{QUESTS_PREFIX} Config reloaded: quests={} payout={}",
+                        config.quests.len(),
+                        config.payout_enabled
+                    );
+                    sink.send_message(&message);
+                    CommandResult::Ok(Some(message))
+                }
+                Err(err) => {
+                    let message = format!("{QUESTS_PREFIX} Reload failed: {err}");
+                    sink.send_message(&message);
+                    CommandResult::Error(message)
+                }
+            }
+        }
+        "add" => {
+            let Some(id) = ctx.args.get(1).cloned() else {
+                return CommandResult::Usage(
+                    "/questsadmin add <id> <kind> <target> <amount> <daily|weekly> <coins> <xp>"
+                        .to_owned(),
+                );
+            };
+            let (
+                Some(kind_raw),
+                Some(target),
+                Some(amount_raw),
+                Some(period_raw),
+                Some(coins_raw),
+                Some(xp_raw),
+            ) = (
+                ctx.args.get(2),
+                ctx.args.get(3),
+                ctx.args.get(4),
+                ctx.args.get(5),
+                ctx.args.get(6),
+                ctx.args.get(7),
+            )
+            else {
+                return CommandResult::Usage(
+                    "/questsadmin add <id> <kind> <target> <amount> <daily|weekly> <coins> <xp>"
+                        .to_owned(),
+                );
+            };
+            let Some(kind) = QuestKind::parse(kind_raw) else {
+                let message = format!("{QUESTS_PREFIX} Unknown quest kind '{kind_raw}'.");
+                sink.send_message(&message);
+                return CommandResult::Error(message);
+            };
+            let Some(period) = QuestPeriod::parse(period_raw) else {
+                let message = format!("{QUESTS_PREFIX} Unknown quest period '{period_raw}'.");
+                sink.send_message(&message);
+                return CommandResult::Error(message);
+            };
+            let (Ok(amount), Ok(reward_coins), Ok(reward_xp)) = (
+                amount_raw.parse::<u32>(),
+                coins_raw.parse::<u64>(),
+                xp_raw.parse::<u64>(),
+            ) else {
+                let message = format!("{QUESTS_PREFIX} Invalid numeric quest field.");
+                sink.send_message(&message);
+                return CommandResult::Error(message);
+            };
+            let definition = QuestDefinition {
+                id: id.clone(),
+                name: id.clone(),
+                kind,
+                target: target.clone(),
+                amount,
+                period,
+                reward_coins,
+                reward_xp,
+            };
+            match service.register_quest(definition) {
+                Ok(()) => {
+                    let message = format!(
+                        "{QUESTS_PREFIX} Registered quest {id} ({} {} x{}).",
+                        kind.name(),
+                        target,
+                        amount
+                    );
+                    sink.send_message(&message);
+                    CommandResult::Ok(Some(message))
+                }
+                Err(err) => {
+                    let message = format!("{QUESTS_PREFIX} {err}");
+                    sink.send_message(&message);
+                    CommandResult::Error(message)
+                }
+            }
+        }
+        "remove" => {
+            let Some(quest_id) = ctx.args.get(1) else {
+                return CommandResult::Usage("/questsadmin remove <id>".to_owned());
+            };
+            if service.remove_quest(quest_id) {
+                let message = format!("{QUESTS_PREFIX} Removed quest {quest_id}.");
+                sink.send_message(&message);
+                CommandResult::Ok(Some(message))
+            } else {
+                let message = format!("{QUESTS_PREFIX} Unknown quest '{quest_id}'.");
+                sink.send_message(&message);
+                CommandResult::Error(message)
+            }
+        }
+        "reset" => {
+            let Some(raw_player) = ctx.args.get(1) else {
+                return CommandResult::Usage("/questsadmin reset <player>".to_owned());
+            };
+            let Some(player) = resolve_player(server, raw_player) else {
+                let message = format!("{QUESTS_PREFIX} Unknown player '{raw_player}'.");
+                sink.send_message(&message);
+                return CommandResult::Error(message);
+            };
+            let removed = service.reset_player(player);
+            let message = if removed {
+                format!("{QUESTS_PREFIX} Reset quest progress for {raw_player}.")
+            } else {
+                format!("{QUESTS_PREFIX} {raw_player} had no quest progress.")
+            };
+            sink.send_message(&message);
+            CommandResult::Ok(Some(message))
+        }
+        "status" => {
+            let snapshot = service.panel_snapshot();
+            let message = format!(
+                "{QUESTS_PREFIX} quests={} players={} events={} completions={} claims={} coins={} xp={}",
+                snapshot.quests,
+                snapshot.players,
+                snapshot.events_recorded,
+                snapshot.completions,
+                snapshot.claims,
+                snapshot.coins_awarded,
+                snapshot.xp_awarded
+            );
+            sink.send_message(&message);
+            CommandResult::Ok(Some(message))
+        }
+        other => {
+            let usage = format!("{QUESTS_PREFIX} Unknown subcommand '{other}'.");
+            sink.send_message(&usage);
+            CommandResult::Usage(usage)
+        }
+    }
+}
+
+fn register_commands(ctx: &mut PluginContext<'_>, service: Arc<QuestsService>) -> SdkResult<()> {
+    let quests_service = Arc::clone(&service);
+    ctx.register_command(
+        CommandSpec::new("quests")
+            .description("View and claim daily and weekly quests")
+            .usage("/quests <list|claim>")
+            .subcommand(CommandSpec::new("list"))
+            .subcommand(CommandSpec::new("claim").arg(ArgSpec::required("quest_id"))),
+        Box::new(move |command_ctx, server, sink| {
+            handle_quests_command(&quests_service, command_ctx, server, sink)
+        }),
+    )?;
+    let admin_service = Arc::clone(&service);
+    ctx.register_command(
+        CommandSpec::new("questsadmin")
+            .permission(ADMIN_PERMISSION)
+            .description("Manage quest definitions and player progress")
+            .usage("/questsadmin <reload|add|remove|reset|status>")
+            .subcommand(CommandSpec::new("reload"))
+            .subcommand(
+                CommandSpec::new("add")
+                    .arg(ArgSpec::required("id").with_type(ArgumentType::Word))
+                    .arg(ArgSpec::required("kind").with_type(ArgumentType::Word))
+                    .arg(ArgSpec::required("target").with_type(ArgumentType::Word))
+                    .arg(ArgSpec::required("amount"))
+                    .arg(ArgSpec::required("period").with_type(ArgumentType::Word))
+                    .arg(ArgSpec::required("coins"))
+                    .arg(ArgSpec::required("xp")),
+            )
+            .subcommand(
+                CommandSpec::new("remove")
+                    .arg(ArgSpec::required("id").with_type(ArgumentType::Word)),
+            )
+            .subcommand(
+                CommandSpec::new("reset")
+                    .arg(ArgSpec::required("player").with_type(ArgumentType::Word)),
+            )
+            .subcommand(CommandSpec::new("status")),
+        Box::new(move |command_ctx, server, sink| {
+            handle_quests_admin_command(&admin_service, command_ctx, server, sink)
+        }),
+    )?;
+    Ok(())
+}
+
+fn register_events(ctx: &mut PluginContext<'_>, service: Arc<QuestsService>) {
+    let break_service = Arc::clone(&service);
+    ctx.subscribe::<BlockBreakEvent>(EventPriority::Normal, move |event, _server| {
+        if event.cancelled {
+            return;
+        }
+        let key = event.block.material.key().key().to_owned();
+        let _ = break_service.record_event(event.player, QuestKind::Break, &key);
+    });
+    let craft_service = Arc::clone(&service);
+    ctx.subscribe::<CraftItemEvent>(EventPriority::Normal, move |event, _server| {
+        if event.cancelled {
+            return;
+        }
+        let key = event
+            .result
+            .as_ref()
+            .map(|item| item.material.key().key().to_owned())
+            .unwrap_or_else(|| event.recipe_key.key().to_owned());
+        let _ = craft_service.record_event(event.player, QuestKind::Craft, &key);
+    });
+    let kill_service = Arc::clone(&service);
+    ctx.subscribe::<EntityDamageByEntityEvent>(EventPriority::Normal, move |event, server| {
+        if event.cancelled {
+            return;
+        }
+        let Some(player) = server.player_by_entity(event.damager_id) else {
+            return;
+        };
+        let _ = kill_service.record_event(player, QuestKind::Kill, "mob");
+    });
+    ctx.subscribe::<PlayerChangedWorldEvent>(EventPriority::Normal, move |event, _server| {
+        let target = event.to.as_str().to_owned();
+        let _ = service.record_event(event.player, QuestKind::Visit, &target);
+    });
+}
+
 impl Plugin for SunriseQuestsPlugin {
     fn meta(&self) -> &PluginMeta {
         &self.meta
     }
 
     fn on_enable(&mut self, ctx: &mut PluginContext<'_>) -> SdkResult<()> {
-        let quests_service = Arc::clone(&self.service);
-        ctx.register_command(
-            CommandSpec::new("quests")
-                .description("View and claim daily and weekly quests")
-                .usage("/quests <list|claim>")
-                .subcommand(CommandSpec::new("list"))
-                .subcommand(CommandSpec::new("claim").arg(ArgSpec::required("quest_id"))),
-            Box::new(move |command_ctx, _server, sink| {
-                handle_quests_command(&quests_service, command_ctx, sink)
-            }),
-        )?;
+        let config_result = {
+            let store = ctx.config();
+            let loaded = load_config(&store);
+            if !store.exists(CONFIG_PATH) {
+                let config = QuestsConfig::default();
+                save_config(&store, &config)?;
+                Ok(config)
+            } else {
+                loaded
+            }
+        };
+        let config = match config_result {
+            Ok(config) => config,
+            Err(err) => {
+                ctx.logger().warn(
+                    PLUGIN_NAME,
+                    &format!("failed to load config, using defaults: {err}"),
+                );
+                QuestsConfig::default()
+            }
+        };
+        self.service.set_data_dir(ctx.data_dir());
+        if let Err(err) = self.service.load_state() {
+            ctx.logger()
+                .warn(PLUGIN_NAME, &format!("failed to load state: {err}"));
+        }
+        if let Err(err) = self.service.apply_config(config) {
+            ctx.logger()
+                .warn(PLUGIN_NAME, &format!("invalid quest config: {err}"));
+        }
+        register_commands(ctx, Arc::clone(&self.service))?;
+        register_events(ctx, Arc::clone(&self.service));
         ctx.register_service(Arc::clone(&self.service))?;
         ctx.logger().info(PLUGIN_NAME, "enabled");
         Ok(())
     }
 
     fn on_disable(&mut self, ctx: &mut PluginContext<'_>) -> SdkResult<()> {
+        let persist_result = {
+            let store = ctx.config();
+            self.service.persist_config(&store)
+        };
+        if let Err(err) = persist_result {
+            ctx.logger()
+                .warn(PLUGIN_NAME, &format!("failed to persist config: {err}"));
+        }
+        if let Err(err) = self.service.persist_state() {
+            ctx.logger()
+                .warn(PLUGIN_NAME, &format!("failed to persist state: {err}"));
+        }
         ctx.logger().info(PLUGIN_NAME, "disabled");
         Ok(())
     }
@@ -585,13 +1217,78 @@ mod tests {
         }
     }
     use std::sync::atomic::{AtomicU64, Ordering};
+    use sunrise_plugin_sdk::config::MemoryConfigStore;
+    use sunrise_plugin_sdk::event::dispatch_event;
+    use sunrise_plugin_sdk::events::block::BlockBreakEvent;
+    use sunrise_plugin_sdk::identity::WorldId;
+    use sunrise_plugin_sdk::item::MaterialId;
     use sunrise_plugin_sdk::live_host::LiveServerHost;
     use sunrise_plugin_sdk::manager::{PluginManager, PluginState};
+    use sunrise_plugin_sdk::player::{MockPlayer, Player};
+    use sunrise_plugin_sdk::spatial::{BlockPos, Location};
+    use sunrise_plugin_sdk::world::BlockState;
 
     fn ok<T, E: fmt::Display>(result: Result<T, E>) -> T {
         match result {
             Ok(value) => value,
             Err(err) => panic!("unexpected error: {err}"),
+        }
+    }
+
+    fn temp_data_dir(tag: &str) -> std::path::PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("sunrise-quests-test-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        dir
+    }
+
+    struct MemoryEconomy {
+        balances: Mutex<BTreeMap<PlayerId, f64>>,
+    }
+
+    impl MemoryEconomy {
+        fn new() -> Self {
+            Self {
+                balances: Mutex::new(BTreeMap::new()),
+            }
+        }
+
+        fn balance_of(&self, player: PlayerId) -> f64 {
+            self.balances
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(&player)
+                .copied()
+                .unwrap_or(0.0)
+        }
+    }
+
+    impl EconomyProvider for MemoryEconomy {
+        fn currency_name(&self) -> &str {
+            "coins"
+        }
+
+        fn balance(&self, player: PlayerId) -> f64 {
+            self.balance_of(player)
+        }
+
+        fn deposit(&self, player: PlayerId, amount: f64) -> SdkResult<f64> {
+            let mut balances = self.balances.lock().unwrap_or_else(PoisonError::into_inner);
+            let entry = balances.entry(player).or_insert(0.0);
+            *entry += amount;
+            Ok(*entry)
+        }
+
+        fn withdraw(&self, player: PlayerId, amount: f64) -> SdkResult<f64> {
+            let mut balances = self.balances.lock().unwrap_or_else(PoisonError::into_inner);
+            let entry = balances.entry(player).or_insert(0.0);
+            *entry -= amount;
+            Ok(*entry)
+        }
+
+        fn has(&self, player: PlayerId, amount: f64) -> bool {
+            self.balance_of(player) >= amount
         }
     }
 
@@ -738,8 +1435,128 @@ mod tests {
     }
 
     #[test]
-    fn enable_disable_round_trip() {
+    fn runtime_defs_config_and_payout() {
+        let service = QuestsService::new();
+        ok(service.register_quest(definition("mine", QuestKind::Break, QuestPeriod::Daily)));
+        let player = PlayerId::new(4);
+        service.record_event(player, QuestKind::Break, "stone");
+        service.record_event(player, QuestKind::Break, "stone");
+        let reward = ok(service.claim(player, "mine"));
         let mut host = LiveServerHost::new();
+        let economy = Arc::new(MemoryEconomy::new());
+        let provider: Arc<dyn EconomyProvider> = Arc::clone(&economy) as Arc<dyn EconomyProvider>;
+        let owner = host.service_owner("tests");
+        ok(host.services_mut().register(owner, Arc::new(provider)));
+        let world = ok(WorldId::new("overworld"));
+        host.server_mut().add_player(MockPlayer::new(
+            player,
+            "Alice",
+            Location::at(world, 0.0, 64.0, 0.0),
+        ));
+        apply_payout(&service, &mut host, player, &reward);
+        assert_eq!(economy.balance_of(player), 50.0);
+        assert_eq!(
+            host.server()
+                .mock_player(player)
+                .map(|p| p.total_experience())
+                .unwrap_or(0),
+            25
+        );
+        assert!(service.remove_quest("mine"));
+        assert!(!service.remove_quest("mine"));
+        assert!(!service.reset_player(player));
+        let store = MemoryConfigStore::new();
+        let config = QuestsConfig {
+            quests: vec![QuestDefinition {
+                id: "week".to_owned(),
+                name: "Weekly".to_owned(),
+                kind: QuestKind::Visit,
+                target: "*".to_owned(),
+                amount: 3,
+                period: QuestPeriod::Weekly,
+                reward_coins: 10,
+                reward_xp: 5,
+            }],
+            payout_enabled: false,
+        };
+        ok(save_config(&store, &config));
+        assert_eq!(ok(load_config(&store)), config);
+        ok(service.reload_config(&store));
+        assert_eq!(service.panel_snapshot().quests, 1);
+    }
+
+    #[test]
+    fn crash_restart_restores_defs_progress_and_claims() {
+        let dir =
+            std::env::temp_dir().join(format!("sunrise-quests-restart-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        ok(std::fs::create_dir_all(&dir));
+        let service = QuestsService::new();
+        service.set_data_dir(dir.clone());
+        ok(service.register_quest(QuestDefinition {
+            amount: 1,
+            ..definition("mine", QuestKind::Break, QuestPeriod::Daily)
+        }));
+        let player = PlayerId::new(7);
+        service.record_event(player, QuestKind::Break, "stone");
+        ok(service.claim(player, "mine"));
+        ok(service.persist_state());
+
+        let restarted = QuestsService::new();
+        restarted.set_data_dir(dir.clone());
+        assert!(ok(restarted.load_state()));
+        assert_eq!(restarted.panel_snapshot().quests, 1);
+        assert_eq!(restarted.panel_snapshot().claims, 1);
+        let quests = restarted.quests_for(player);
+        assert_eq!(quests.len(), 1);
+        assert!(quests[0].claimed);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn block_break_hook_advances_break_quest() {
+        let dir = temp_data_dir("block_break_hook_advances_break_quest");
+        let mut host = LiveServerHost::new();
+        host.server_mut().set_data_dir(dir.clone());
+        let mut manager = PluginManager::new();
+        let plugin = SunriseQuestsPlugin::new();
+        let service = plugin.service();
+        assert!(manager.register(Box::new(plugin)).is_ok());
+        assert!(manager.enable_plugin(PLUGIN_NAME, &mut host).is_ok());
+        ok(service.register_quest(QuestDefinition {
+            id: "stone".to_owned(),
+            name: "Break stone".to_owned(),
+            kind: QuestKind::Break,
+            target: "stone".to_owned(),
+            amount: 3,
+            period: QuestPeriod::Daily,
+            reward_coins: 10,
+            reward_xp: 5,
+        }));
+        let world = ok(WorldId::new("overworld"));
+        let player = PlayerId::new(2);
+        let mut event = BlockBreakEvent {
+            pos: BlockPos::new(0, 64, 0),
+            world,
+            block: BlockState::new(MaterialId::vanilla("stone")),
+            player,
+            drop_items: true,
+            exp_to_drop: 0,
+            cancelled: false,
+        };
+        ok(dispatch_event(&mut host, &mut event));
+        let quests = service.quests_for(player);
+        assert_eq!(quests.len(), 1);
+        assert_eq!(quests[0].progress, 1);
+        assert!(manager.disable_plugin(PLUGIN_NAME, &mut host).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn enable_disable_round_trip() {
+        let dir = temp_data_dir("roundtrip");
+        let mut host = LiveServerHost::new();
+        host.server_mut().set_data_dir(dir.clone());
         let mut manager = PluginManager::new();
         assert!(
             manager
@@ -749,5 +1566,6 @@ mod tests {
         assert!(manager.enable_plugin(PLUGIN_NAME, &mut host).is_ok());
         assert_eq!(manager.state(PLUGIN_NAME), Some(&PluginState::Enabled));
         assert!(manager.disable_plugin(PLUGIN_NAME, &mut host).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

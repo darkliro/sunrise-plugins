@@ -1,28 +1,40 @@
 #![forbid(unsafe_code)]
 //! `sunrise-voting`: signed NuVotifier-compatible vote intake with rewards, streaks and parties.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use sunrise_plugin_sdk::admin_panel::{PanelDescriptor, PanelWidget};
-use sunrise_plugin_sdk::command::CommandSpec;
+use sunrise_plugin_sdk::brigadier::ArgumentType;
+use sunrise_plugin_sdk::command::{ArgSpec, CommandSpec};
 use sunrise_plugin_sdk::component::Component;
+use sunrise_plugin_sdk::config::ConfigStore;
 use sunrise_plugin_sdk::error::SdkResult;
+use sunrise_plugin_sdk::event::EventPriority;
+use sunrise_plugin_sdk::events::player::PlayerJoinEvent;
 use sunrise_plugin_sdk::plugin::{ApiVersion, CommandResult, PluginMeta};
 use sunrise_plugin_sdk::prelude::{Plugin, PluginContext};
 
 pub const PLUGIN_NAME: &str = "sunrise-voting";
 pub const VOTE_SERVICE: &str = "NuVotifier";
+pub const ADMIN_PERMISSION: &str = "sunrise.voting.admin";
+pub const CONFIG_PATH: &str = "voting.toml";
+pub const STATE_FILE: &str = "voting-state.json";
+const STATE_VERSION: u32 = 1;
 pub const MAX_BODY_BYTES: usize = 4096;
 pub const MAX_SKEW_MS: u64 = 5 * 60 * 1_000;
 pub const MIN_SECRET_BYTES: usize = 16;
 pub const MAX_NONCE_LEN: usize = 64;
 pub const MAX_USERNAME_LEN: usize = 16;
+pub const MAX_OFFLINE_QUEUE: usize = 512;
 pub const DAY_MS: u64 = 86_400_000;
+
+mod storage;
+use crate::storage::{atomic_write, confined_read_path, confined_write_path};
 
 const SHA256_K: [u32; 64] = [
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
@@ -343,7 +355,77 @@ pub struct VoteReward {
     pub amount: u64,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueuedVoteReward {
+    pub username: String,
+    pub rewards: Vec<VoteReward>,
+    pub queued_at_ms: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct VotingConfig {
+    pub rewards: Vec<VoteReward>,
+    pub party_goal: u64,
+    pub max_skew_ms: u64,
+    pub offline_queue_enabled: bool,
+}
+
+impl Default for VotingConfig {
+    fn default() -> Self {
+        Self {
+            rewards: vec![
+                VoteReward {
+                    name: "coins".to_owned(),
+                    amount: 100,
+                },
+                VoteReward {
+                    name: "xp".to_owned(),
+                    amount: 50,
+                },
+            ],
+            party_goal: 100,
+            max_skew_ms: MAX_SKEW_MS,
+            offline_queue_enabled: true,
+        }
+    }
+}
+
+impl VotingConfig {
+    #[must_use]
+    pub fn normalized(mut self) -> Self {
+        self.rewards
+            .retain(|reward| !reward.name.trim().is_empty() && reward.amount > 0);
+        self.party_goal = self.party_goal.max(1);
+        self.max_skew_ms = self.max_skew_ms.clamp(1_000, 24 * 60 * 60 * 1_000);
+        self
+    }
+}
+
+pub fn load_config(store: &dyn ConfigStore) -> SdkResult<VotingConfig> {
+    match store.load_raw(CONFIG_PATH)? {
+        Some(raw) => toml::from_str::<VotingConfig>(&raw)
+            .map(VotingConfig::normalized)
+            .map_err(|err| {
+                sunrise_plugin_sdk::error::SdkError::ConfigError(format!(
+                    "invalid {CONFIG_PATH}: {err}"
+                ))
+            }),
+        None => Ok(VotingConfig::default().normalized()),
+    }
+}
+
+pub fn save_config(store: &dyn ConfigStore, config: &VotingConfig) -> SdkResult<()> {
+    let normalized = config.clone().normalized();
+    let raw = toml::to_string(&normalized).map_err(|err| {
+        sunrise_plugin_sdk::error::SdkError::ConfigError(format!(
+            "failed to render {CONFIG_PATH}: {err}"
+        ))
+    })?;
+    store.save_raw(CONFIG_PATH, &raw)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VoteAccepted {
     pub username: String,
     pub votes: u32,
@@ -355,7 +437,7 @@ pub struct VoteAccepted {
     pub party_triggered: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VoterRecord {
     pub username: String,
     pub votes: u32,
@@ -374,9 +456,38 @@ pub struct VotingPanelSnapshot {
     pub party_goal: u64,
     pub party_progress: u64,
     pub parties_triggered: u64,
+    pub offline_pending: usize,
     pub secret_configured: bool,
     pub max_body_bytes: usize,
     pub max_skew_ms: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct StoredState {
+    #[serde(default)]
+    version: u32,
+    #[serde(default)]
+    voters: Vec<VoterRecord>,
+    #[serde(default)]
+    nonces: BTreeMap<String, u64>,
+    #[serde(default)]
+    rewards: Vec<VoteReward>,
+    #[serde(default)]
+    total_votes: u64,
+    #[serde(default)]
+    rejected_votes: u64,
+    #[serde(default)]
+    reward_grants: u64,
+    #[serde(default)]
+    party_goal: u64,
+    #[serde(default)]
+    party_progress: u64,
+    #[serde(default)]
+    parties_triggered: u64,
+    #[serde(default)]
+    max_skew_ms: u64,
+    #[serde(default)]
+    offline_queue: Vec<QueuedVoteReward>,
 }
 
 struct VotingState {
@@ -390,12 +501,17 @@ struct VotingState {
     party_progress: u64,
     parties_triggered: u64,
     max_skew_ms: u64,
+    offline_queue: VecDeque<QueuedVoteReward>,
+    offline_queue_enabled: bool,
     revision: u64,
 }
 
 pub struct VotingService {
     secret: SecretKey,
     state: Mutex<VotingState>,
+    data_dir: Mutex<Option<PathBuf>>,
+    write_lock: Arc<Mutex<()>>,
+    last_written_revision: Arc<Mutex<u64>>,
     clock: Arc<dyn Fn() -> u64 + Send + Sync>,
 }
 
@@ -415,48 +531,212 @@ impl VotingService {
 
     #[must_use]
     pub fn with_clock(secret: SecretKey, clock: Arc<dyn Fn() -> u64 + Send + Sync>) -> Self {
+        let default_config = VotingConfig::default();
         Self {
             secret,
             state: Mutex::new(VotingState {
                 votes: BTreeMap::new(),
                 nonces: BTreeMap::new(),
-                rewards: vec![
-                    VoteReward {
-                        name: "coins".to_owned(),
-                        amount: 100,
-                    },
-                    VoteReward {
-                        name: "xp".to_owned(),
-                        amount: 50,
-                    },
-                ],
+                rewards: default_config.rewards,
                 total_votes: 0,
                 rejected_votes: 0,
                 reward_grants: 0,
-                party_goal: 100,
+                party_goal: default_config.party_goal,
                 party_progress: 0,
                 parties_triggered: 0,
-                max_skew_ms: MAX_SKEW_MS,
+                max_skew_ms: default_config.max_skew_ms,
+                offline_queue: VecDeque::new(),
+                offline_queue_enabled: default_config.offline_queue_enabled,
                 revision: 0,
             }),
+            data_dir: Mutex::new(None),
+            write_lock: Arc::new(Mutex::new(())),
+            last_written_revision: Arc::new(Mutex::new(0)),
             clock,
         }
+    }
+
+    pub fn set_data_dir(&self, dir: PathBuf) {
+        *self.data_dir.lock().unwrap_or_else(PoisonError::into_inner) = Some(dir);
     }
 
     fn lock(&self) -> MutexGuard<'_, VotingState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub fn set_rewards(&self, rewards: Vec<VoteReward>) -> Result<(), &'static str> {
+    #[must_use]
+    pub fn config(&self) -> VotingConfig {
+        let state = self.lock();
+        VotingConfig {
+            rewards: state.rewards.clone(),
+            party_goal: state.party_goal,
+            max_skew_ms: state.max_skew_ms,
+            offline_queue_enabled: state.offline_queue_enabled,
+        }
+        .normalized()
+    }
+
+    pub fn replace_config(&self, config: VotingConfig) {
+        let config = config.normalized();
         let mut state = self.lock();
+        state.rewards = config.rewards;
+        state.party_goal = config.party_goal;
+        state.max_skew_ms = config.max_skew_ms;
+        state.offline_queue_enabled = config.offline_queue_enabled;
+        state.revision = state.revision.saturating_add(1);
+    }
+
+    pub fn reload_config(&self, store: &dyn ConfigStore) -> SdkResult<VotingConfig> {
+        let config = load_config(store)?;
+        self.replace_config(config.clone());
+        Ok(config)
+    }
+
+    pub fn persist_config(&self, store: &dyn ConfigStore) -> SdkResult<()> {
+        save_config(store, &self.config())
+    }
+
+    fn state_snapshot(&self) -> Option<(PathBuf, u64, StoredState)> {
+        let dir = self
+            .data_dir
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()?;
+        let state = self.lock();
+        Some((
+            dir,
+            state.revision,
+            StoredState {
+                version: STATE_VERSION,
+                voters: state.votes.values().cloned().collect(),
+                nonces: state.nonces.clone(),
+                rewards: state.rewards.clone(),
+                total_votes: state.total_votes,
+                rejected_votes: state.rejected_votes,
+                reward_grants: state.reward_grants,
+                party_goal: state.party_goal,
+                party_progress: state.party_progress,
+                parties_triggered: state.parties_triggered,
+                max_skew_ms: state.max_skew_ms,
+                offline_queue: state.offline_queue.iter().cloned().collect(),
+            },
+        ))
+    }
+
+    /// Restores votes, streaks, nonces and queued offline rewards after a restart.
+    pub fn load_state(&self) -> Result<bool, String> {
+        let Some(dir) = self
+            .data_dir
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+        else {
+            return Ok(false);
+        };
+        let path = confined_read_path(&dir, Path::new(STATE_FILE))
+            .map_err(|err| format!("resolve {STATE_FILE}: {err}"))?;
+        if !path.exists() {
+            return Ok(false);
+        }
+        let bytes =
+            std::fs::read(&path).map_err(|err| format!("read {}: {err}", path.display()))?;
+        let stored: StoredState =
+            serde_json::from_slice(&bytes).map_err(|err| format!("parse {STATE_FILE}: {err}"))?;
+        if stored.version != STATE_VERSION {
+            return Err(format!(
+                "unsupported {STATE_FILE} version {} (expected {STATE_VERSION})",
+                stored.version
+            ));
+        }
+        let mut votes = BTreeMap::new();
+        for voter in stored.voters {
+            if !valid_username(&voter.username) {
+                continue;
+            }
+            votes.insert(voter.username.clone(), voter);
+        }
+        let mut state = self.lock();
+        state.votes = votes;
+        state.nonces = stored.nonces;
+        state.rewards = stored.rewards;
+        state.total_votes = stored.total_votes;
+        state.rejected_votes = stored.rejected_votes;
+        state.reward_grants = stored.reward_grants;
+        state.party_goal = stored.party_goal.max(1);
+        state.party_progress = stored.party_progress;
+        state.parties_triggered = stored.parties_triggered;
+        state.max_skew_ms = stored.max_skew_ms.max(1_000);
+        state.offline_queue = stored.offline_queue.into_iter().collect();
+        while state.offline_queue.len() > MAX_OFFLINE_QUEUE {
+            let _ = state.offline_queue.pop_front();
+        }
+        state.revision = state.revision.saturating_add(1);
+        Ok(true)
+    }
+
+    /// Atomically persists vote state without holding the state mutex.
+    pub fn persist_state(&self) -> Result<(), String> {
+        let Some((dir, revision, stored)) = self.state_snapshot() else {
+            return Ok(());
+        };
+        let _guard = self
+            .write_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut last = self
+            .last_written_revision
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if revision < *last {
+            return Ok(());
+        }
+        let bytes =
+            serde_json::to_vec(&stored).map_err(|err| format!("serialize {STATE_FILE}: {err}"))?;
+        let path = confined_write_path(&dir, Path::new(STATE_FILE))
+            .map_err(|err| format!("resolve {STATE_FILE}: {err}"))?;
+        atomic_write(&path, &bytes).map_err(|err| format!("write {}: {err}", path.display()))?;
+        *last = revision;
+        Ok(())
+    }
+
+    /// Persists state on a background thread off the tick/event path.
+    pub fn persist_state_async(&self) {
+        let Some((dir, revision, stored)) = self.state_snapshot() else {
+            return;
+        };
+        let write_lock = Arc::clone(&self.write_lock);
+        let last_written = Arc::clone(&self.last_written_revision);
+        std::thread::spawn(move || {
+            let _guard = write_lock.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut last = last_written.lock().unwrap_or_else(PoisonError::into_inner);
+            if revision < *last {
+                return;
+            }
+            let Ok(bytes) = serde_json::to_vec(&stored) else {
+                return;
+            };
+            let Ok(path) = confined_write_path(&dir, Path::new(STATE_FILE)) else {
+                return;
+            };
+            if atomic_write(&path, &bytes).is_ok() {
+                *last = revision;
+            }
+        });
+    }
+
+    pub fn set_rewards(&self, rewards: Vec<VoteReward>) -> Result<(), &'static str> {
         if rewards
             .iter()
             .any(|reward| reward.name.trim().is_empty() || reward.amount == 0)
         {
             return Err("reward name and amount must be non-zero");
         }
-        state.rewards = rewards;
-        state.revision = state.revision.saturating_add(1);
+        {
+            let mut state = self.lock();
+            state.rewards = rewards;
+            state.revision = state.revision.saturating_add(1);
+        }
+        self.persist_state_async();
         Ok(())
     }
 
@@ -464,21 +744,104 @@ impl VotingService {
         if goal == 0 {
             return Err("vote party goal must be at least 1");
         }
-        let mut state = self.lock();
-        state.party_goal = goal;
-        state.revision = state.revision.saturating_add(1);
+        {
+            let mut state = self.lock();
+            state.party_goal = goal;
+            state.revision = state.revision.saturating_add(1);
+        }
+        self.persist_state_async();
         Ok(())
     }
 
     pub fn set_max_skew_ms(&self, skew_ms: u64) {
-        let mut state = self.lock();
-        state.max_skew_ms = skew_ms.max(1_000);
+        {
+            let mut state = self.lock();
+            state.max_skew_ms = skew_ms.max(1_000);
+            state.revision = state.revision.saturating_add(1);
+        }
+        self.persist_state_async();
+    }
+
+    /// Manually triggers a vote party, resetting progress and returning the new party count.
+    pub fn trigger_party(&self) -> u64 {
+        let count = {
+            let mut state = self.lock();
+            state.party_progress = 0;
+            state.parties_triggered = state.parties_triggered.saturating_add(1);
+            state.revision = state.revision.saturating_add(1);
+            state.parties_triggered
+        };
+        self.persist_state_async();
+        count
+    }
+
+    /// Queues rewards for an offline voter to be drained when they next join.
+    pub fn queue_offline_reward(
+        &self,
+        username: &str,
+        rewards: Vec<VoteReward>,
+        now_ms: u64,
+    ) -> Result<(), &'static str> {
+        if !valid_username(username) {
+            return Err("invalid voter username");
+        }
+        if rewards
+            .iter()
+            .any(|reward| reward.name.trim().is_empty() || reward.amount == 0)
+        {
+            return Err("reward name and amount must be non-zero");
+        }
+        {
+            let mut state = self.lock();
+            if !state.offline_queue_enabled {
+                return Err("offline reward queue is disabled");
+            }
+            if state.offline_queue.len() >= MAX_OFFLINE_QUEUE {
+                let _ = state.offline_queue.pop_front();
+            }
+            state.offline_queue.push_back(QueuedVoteReward {
+                username: username.to_owned(),
+                rewards,
+                queued_at_ms: now_ms,
+            });
+            state.revision = state.revision.saturating_add(1);
+        }
+        self.persist_state_async();
+        Ok(())
+    }
+
+    /// Removes and returns queued offline rewards for `username` (case-insensitive).
+    pub fn drain_offline_for(&self, username: &str) -> Vec<QueuedVoteReward> {
+        let drained: Vec<QueuedVoteReward> = {
+            let mut state = self.lock();
+            let mut drained = Vec::new();
+            let mut kept = VecDeque::new();
+            while let Some(entry) = state.offline_queue.pop_front() {
+                if entry.username.eq_ignore_ascii_case(username) {
+                    drained.push(entry);
+                } else {
+                    kept.push_back(entry);
+                }
+            }
+            state.offline_queue = kept;
+            if !drained.is_empty() {
+                state.revision = state.revision.saturating_add(1);
+            }
+            drained
+        };
+        if !drained.is_empty() {
+            self.persist_state_async();
+        }
+        drained
     }
 
     fn reject(&self, reason: VoteRejection) -> VoteRejection {
-        let mut state = self.lock();
-        state.rejected_votes = state.rejected_votes.saturating_add(1);
-        state.revision = state.revision.saturating_add(1);
+        {
+            let mut state = self.lock();
+            state.rejected_votes = state.rejected_votes.saturating_add(1);
+            state.revision = state.revision.saturating_add(1);
+        }
+        self.persist_state_async();
         reason
     }
 
@@ -539,59 +902,64 @@ impl VotingService {
         if !constant_time_eq(&supplied, &expected) {
             return Err(self.reject(VoteRejection::InvalidSignature));
         }
-        let mut state = self.lock();
-        Self::prune_nonces(&mut state, now_ms);
-        if state.nonces.contains_key(&envelope.nonce) {
-            let rejected = VoteRejection::ReplayedNonce;
-            state.rejected_votes = state.rejected_votes.saturating_add(1);
+        let accepted = {
+            let mut state = self.lock();
+            Self::prune_nonces(&mut state, now_ms);
+            if state.nonces.contains_key(&envelope.nonce) {
+                state.rejected_votes = state.rejected_votes.saturating_add(1);
+                state.revision = state.revision.saturating_add(1);
+                drop(state);
+                self.persist_state_async();
+                return Err(VoteRejection::ReplayedNonce);
+            }
+            state.nonces.insert(envelope.nonce.clone(), now_ms);
+
+            let day = envelope.timestamp_ms / DAY_MS;
+            let record = state
+                .votes
+                .entry(envelope.username.clone())
+                .or_insert_with(|| VoterRecord {
+                    username: envelope.username.clone(),
+                    votes: 0,
+                    streak_days: 0,
+                    last_vote_day: None,
+                });
+            record.votes = record.votes.saturating_add(1);
+            record.streak_days = match record.last_vote_day {
+                Some(last) if last == day => record.streak_days.max(1),
+                Some(last) if last.saturating_add(1) == day => record.streak_days.saturating_add(1),
+                _ => 1,
+            };
+            record.last_vote_day = Some(day);
+            let votes = record.votes;
+            let streak_days = record.streak_days;
+
+            state.total_votes = state.total_votes.saturating_add(1);
+            let rewards = state.rewards.clone();
+            if !rewards.is_empty() {
+                state.reward_grants = state.reward_grants.saturating_add(1);
+            }
+            state.party_progress = state.party_progress.saturating_add(1);
+            let party_triggered = state.party_progress >= state.party_goal;
+            if party_triggered {
+                state.party_progress = 0;
+                state.parties_triggered = state.parties_triggered.saturating_add(1);
+            }
+            let party_progress = state.party_progress;
             state.revision = state.revision.saturating_add(1);
-            return Err(rejected);
-        }
-        state.nonces.insert(envelope.nonce.clone(), now_ms);
-
-        let day = envelope.timestamp_ms / DAY_MS;
-        let record = state
-            .votes
-            .entry(envelope.username.clone())
-            .or_insert_with(|| VoterRecord {
-                username: envelope.username.clone(),
-                votes: 0,
-                streak_days: 0,
-                last_vote_day: None,
-            });
-        record.votes = record.votes.saturating_add(1);
-        record.streak_days = match record.last_vote_day {
-            Some(last) if last == day => record.streak_days.max(1),
-            Some(last) if last.saturating_add(1) == day => record.streak_days.saturating_add(1),
-            _ => 1,
+            VoteAccepted {
+                username: envelope.username,
+                votes,
+                streak_days,
+                rewards,
+                total_votes: state.total_votes,
+                party_progress,
+                party_goal,
+                party_triggered,
+            }
         };
-        record.last_vote_day = Some(day);
-        let votes = record.votes;
-        let streak_days = record.streak_days;
-
-        state.total_votes = state.total_votes.saturating_add(1);
-        let rewards = state.rewards.clone();
-        if !rewards.is_empty() {
-            state.reward_grants = state.reward_grants.saturating_add(1);
-        }
-        state.party_progress = state.party_progress.saturating_add(1);
-        let party_triggered = state.party_progress >= state.party_goal;
-        if party_triggered {
-            state.party_progress = 0;
-            state.parties_triggered = state.parties_triggered.saturating_add(1);
-        }
-        let party_progress = state.party_progress;
-        state.revision = state.revision.saturating_add(1);
-        Ok(VoteAccepted {
-            username: envelope.username,
-            votes,
-            streak_days,
-            rewards,
-            total_votes: state.total_votes,
-            party_progress,
-            party_goal,
-            party_triggered,
-        })
+        self.persist_state_async();
+        Ok(accepted)
     }
 
     #[must_use]
@@ -635,6 +1003,7 @@ impl VotingService {
             party_goal: state.party_goal,
             party_progress: state.party_progress,
             parties_triggered: state.parties_triggered,
+            offline_pending: state.offline_queue.len(),
             secret_configured: !self.secret.as_bytes().is_empty(),
             max_body_bytes: MAX_BODY_BYTES,
             max_skew_ms: state.max_skew_ms,
@@ -673,6 +1042,7 @@ impl VotingService {
                 PanelWidget::metric("unique_voters", snapshot.unique_voters as f64),
                 PanelWidget::metric("party_progress", snapshot.party_progress as f64),
                 PanelWidget::metric("parties_triggered", snapshot.parties_triggered as f64),
+                PanelWidget::metric("offline_pending", snapshot.offline_pending as f64),
                 PanelWidget::log(top),
             ])
     }
@@ -733,58 +1103,96 @@ impl SunriseVotingPlugin {
     }
 }
 
-impl Plugin for SunriseVotingPlugin {
-    fn meta(&self) -> &PluginMeta {
-        &self.meta
-    }
+fn register_commands(ctx: &mut PluginContext<'_>, service: Arc<VotingService>) -> SdkResult<()> {
+    let vote_service = Arc::clone(&service);
+    ctx.register_command(
+        CommandSpec::new("vote")
+            .description("Show vote totals and your vote streak")
+            .usage("/vote"),
+        Box::new(move |_command_ctx, _server, sink| {
+            handle_vote_command(&vote_service, sink);
+            CommandResult::Ok(None)
+        }),
+    )?;
+    let top_service = Arc::clone(&service);
+    ctx.register_command(
+        CommandSpec::new("votetop")
+            .description("Show the top voters")
+            .usage("/votetop"),
+        Box::new(move |_command_ctx, _server, sink| {
+            let snapshot = top_service.panel_snapshot();
+            let top = top_service.top_voters(5);
+            let body = if top.is_empty() {
+                "No votes recorded yet.".to_owned()
+            } else {
+                top.iter()
+                    .enumerate()
+                    .map(|(i, voter)| {
+                        format!("#{} {} ({} votes)", i + 1, voter.username, voter.votes)
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" | ")
+            };
+            let message = format!(
+                "[Vote] Top voters ({} total votes): {}",
+                snapshot.total_votes, body
+            );
+            sink.send_message(&message);
+            CommandResult::Ok(Some(message))
+        }),
+    )?;
+    let admin_service = Arc::clone(&service);
+    ctx.register_command(
+        CommandSpec::new("votingadmin")
+            .permission(ADMIN_PERMISSION)
+            .description("Manage voting rewards, vote parties and the offline queue")
+            .usage("/votingadmin <reload|setparty|triggerparty|queue|queueclear|status>")
+            .subcommand(CommandSpec::new("reload"))
+            .subcommand(
+                CommandSpec::new("setparty").arg(ArgSpec::required("goal").with_type(
+                    ArgumentType::Integer {
+                        min: 1,
+                        max: i32::MAX,
+                    },
+                )),
+            )
+            .subcommand(CommandSpec::new("triggerparty"))
+            .subcommand(
+                CommandSpec::new("queue").arg(
+                    ArgSpec::required("player")
+                        .with_type(sunrise_plugin_sdk::brigadier::ArgumentType::Word),
+                ),
+            )
+            .subcommand(CommandSpec::new("queueclear"))
+            .subcommand(CommandSpec::new("status")),
+        Box::new(move |command_ctx, server, sink| {
+            handle_voting_admin_command(&admin_service, command_ctx, server, sink)
+        }),
+    )?;
+    Ok(())
+}
 
-    fn on_enable(&mut self, ctx: &mut PluginContext<'_>) -> SdkResult<()> {
-        let vote_service = Arc::clone(&self.service);
-        ctx.register_command(
-            CommandSpec::new("vote")
-                .description("Show vote totals and your vote streak")
-                .usage("/vote"),
-            Box::new(move |_command_ctx, _server, sink| {
-                handle_vote_command(&vote_service, sink);
-                CommandResult::Ok(None)
-            }),
-        )?;
-        let top_service = Arc::clone(&self.service);
-        ctx.register_command(
-            CommandSpec::new("votetop")
-                .description("Show the top voters")
-                .usage("/votetop"),
-            Box::new(move |_command_ctx, _server, sink| {
-                let snapshot = top_service.panel_snapshot();
-                let top = top_service.top_voters(5);
-                let body = if top.is_empty() {
-                    "No votes recorded yet.".to_owned()
-                } else {
-                    top.iter()
-                        .enumerate()
-                        .map(|(i, voter)| {
-                            format!("#{} {} ({} votes)", i + 1, voter.username, voter.votes)
-                        })
-                        .collect::<Vec<_>>()
-                        .join(" | ")
-                };
-                let message = format!(
-                    "[Vote] Top voters ({} total votes): {}",
-                    snapshot.total_votes, body
-                );
-                sink.send_message(&message);
-                CommandResult::Ok(Some(message))
-            }),
-        )?;
-        ctx.register_service(Arc::clone(&self.service))?;
-        ctx.logger().info(PLUGIN_NAME, "enabled");
-        Ok(())
-    }
-
-    fn on_disable(&mut self, ctx: &mut PluginContext<'_>) -> SdkResult<()> {
-        ctx.logger().info(PLUGIN_NAME, "disabled");
-        Ok(())
-    }
+fn register_events(ctx: &mut PluginContext<'_>, service: Arc<VotingService>) {
+    ctx.subscribe::<PlayerJoinEvent>(EventPriority::Normal, move |event, server| {
+        let name = server
+            .online_players()
+            .into_iter()
+            .find(|player| player.id == event.player)
+            .map(|player| player.name);
+        let Some(name) = name else {
+            return;
+        };
+        let queued = service.drain_offline_for(&name);
+        if queued.is_empty() {
+            return;
+        }
+        let total_rewards: usize = queued.iter().map(|entry| entry.rewards.len()).sum();
+        let notice =
+            format!("[Vote] {name}, {total_rewards} pending vote reward(s) were delivered.");
+        let _ = server.with_player(event.player, &mut |target| {
+            target.send_component(&Component::text(notice.clone()));
+        });
+    });
 }
 
 fn handle_vote_command(
@@ -797,6 +1205,203 @@ fn handle_vote_command(
         snapshot.total_votes, snapshot.unique_voters, snapshot.party_progress, snapshot.party_goal
     );
     sink.send_message(&message);
+}
+
+fn handle_voting_admin_command(
+    service: &VotingService,
+    ctx: &sunrise_plugin_sdk::command::CommandContext<'_>,
+    server: &mut dyn sunrise_plugin_sdk::prelude::ServerContext,
+    sink: &mut dyn sunrise_plugin_sdk::actor::MessageSink,
+) -> CommandResult {
+    let Some(sub) = ctx.args.first().map(String::as_str) else {
+        let usage =
+            "[Vote] Usage: /votingadmin <reload|setparty|triggerparty|queue|queueclear|status>";
+        sink.send_message(usage);
+        return CommandResult::Usage(usage.to_owned());
+    };
+    match sub {
+        "reload" => {
+            let store =
+                sunrise_plugin_sdk::config::ScopedConfigStore::new(server.config(), PLUGIN_NAME);
+            match service.reload_config(&store) {
+                Ok(config) => {
+                    let message = format!(
+                        "[Vote] Config reloaded: rewards={} party_goal={} max_skew_ms={}",
+                        config.rewards.len(),
+                        config.party_goal,
+                        config.max_skew_ms
+                    );
+                    sink.send_message(&message);
+                    CommandResult::Ok(Some(message))
+                }
+                Err(err) => {
+                    let message = format!("[Vote] Reload failed: {err}");
+                    sink.send_message(&message);
+                    CommandResult::Error(message)
+                }
+            }
+        }
+        "setparty" => {
+            let Some(raw) = ctx.args.get(1) else {
+                return CommandResult::Usage("/votingadmin setparty <goal>".to_owned());
+            };
+            let Ok(goal) = raw.parse::<u64>() else {
+                let message = "[Vote] Party goal must be a positive integer.".to_owned();
+                sink.send_message(&message);
+                return CommandResult::Error(message);
+            };
+            match service.set_party_goal(goal) {
+                Ok(()) => {
+                    let message = format!("[Vote] Party goal set to {goal}.");
+                    sink.send_message(&message);
+                    CommandResult::Ok(Some(message))
+                }
+                Err(err) => {
+                    let message = format!("[Vote] {err}");
+                    sink.send_message(&message);
+                    CommandResult::Error(message)
+                }
+            }
+        }
+        "triggerparty" => {
+            let count = service.trigger_party();
+            server.broadcast(&Component::text("[Vote] A vote party was triggered!"));
+            let message = format!("[Vote] Vote party triggered ({count} total).");
+            sink.send_message(&message);
+            CommandResult::Ok(Some(message))
+        }
+        "queue" => {
+            let Some(raw) = ctx.args.get(1) else {
+                return CommandResult::Usage("/votingadmin queue <player>".to_owned());
+            };
+            let resolved = server
+                .player_by_name(raw)
+                .or_else(|| server.offline_player_by_name(raw).map(|player| player.id()));
+            let name = resolved
+                .and_then(|id| {
+                    server
+                        .offline_player(id)
+                        .and_then(|p| p.name().map(str::to_owned))
+                })
+                .unwrap_or_else(|| raw.clone());
+            let rewards = service.rewards();
+            match service.queue_offline_reward(&name, rewards.clone(), service.now()) {
+                Ok(()) => {
+                    let message = format!("[Vote] Queued {} reward(s) for {name}.", rewards.len());
+                    sink.send_message(&message);
+                    CommandResult::Ok(Some(message))
+                }
+                Err(err) => {
+                    let message = format!("[Vote] {err}");
+                    sink.send_message(&message);
+                    CommandResult::Error(message)
+                }
+            }
+        }
+        "queueclear" => {
+            let snapshot = service.panel_snapshot();
+            let cleared = service.clear_offline_queue();
+            let message = format!(
+                "[Vote] Cleared {cleared} queued reward(s) (was {}).",
+                snapshot.offline_pending
+            );
+            sink.send_message(&message);
+            CommandResult::Ok(Some(message))
+        }
+        "status" => {
+            let snapshot = service.panel_snapshot();
+            let message = format!(
+                "[Vote] votes={} rejected={} voters={} party={}/{} offline_pending={} secret={}",
+                snapshot.total_votes,
+                snapshot.rejected_votes,
+                snapshot.unique_voters,
+                snapshot.party_progress,
+                snapshot.party_goal,
+                snapshot.offline_pending,
+                snapshot.secret_configured
+            );
+            sink.send_message(&message);
+            CommandResult::Ok(Some(message))
+        }
+        other => {
+            let usage = format!("[Vote] Unknown subcommand '{other}'.");
+            sink.send_message(&usage);
+            CommandResult::Usage(usage)
+        }
+    }
+}
+
+impl Plugin for SunriseVotingPlugin {
+    fn meta(&self) -> &PluginMeta {
+        &self.meta
+    }
+
+    fn on_enable(&mut self, ctx: &mut PluginContext<'_>) -> SdkResult<()> {
+        let config_result = {
+            let store = ctx.config();
+            let loaded = load_config(&store);
+            if !store.exists(CONFIG_PATH) {
+                let config = VotingConfig::default().normalized();
+                save_config(&store, &config)?;
+                Ok(config)
+            } else {
+                loaded
+            }
+        };
+        match config_result {
+            Ok(config) => self.service.replace_config(config),
+            Err(err) => ctx.logger().warn(
+                PLUGIN_NAME,
+                &format!("failed to load config, using defaults: {err}"),
+            ),
+        }
+        self.service.set_data_dir(ctx.data_dir());
+        if let Err(err) = self.service.load_state() {
+            ctx.logger()
+                .warn(PLUGIN_NAME, &format!("failed to load state: {err}"));
+        }
+        register_commands(ctx, Arc::clone(&self.service))?;
+        register_events(ctx, Arc::clone(&self.service));
+        ctx.register_service(Arc::clone(&self.service))?;
+        ctx.logger().info(PLUGIN_NAME, "enabled");
+        Ok(())
+    }
+
+    fn on_disable(&mut self, ctx: &mut PluginContext<'_>) -> SdkResult<()> {
+        let persist_result = {
+            let store = ctx.config();
+            self.service.persist_config(&store)
+        };
+        if let Err(err) = persist_result {
+            ctx.logger()
+                .warn(PLUGIN_NAME, &format!("failed to persist config: {err}"));
+        }
+        if let Err(err) = self.service.persist_state() {
+            ctx.logger()
+                .warn(PLUGIN_NAME, &format!("failed to persist state: {err}"));
+        }
+        ctx.logger().info(PLUGIN_NAME, "disabled");
+        Ok(())
+    }
+}
+
+impl VotingService {
+    /// Clears every queued offline reward, returning how many entries were removed.
+    pub fn clear_offline_queue(&self) -> usize {
+        let removed = {
+            let mut state = self.lock();
+            let removed = state.offline_queue.len();
+            state.offline_queue.clear();
+            if removed > 0 {
+                state.revision = state.revision.saturating_add(1);
+            }
+            removed
+        };
+        if removed > 0 {
+            self.persist_state_async();
+        }
+        removed
+    }
 }
 
 #[cfg(test)]
@@ -825,6 +1430,7 @@ mod tests {
     }
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
+    use sunrise_plugin_sdk::config::MemoryConfigStore;
     use sunrise_plugin_sdk::live_host::LiveServerHost;
     use sunrise_plugin_sdk::manager::{PluginManager, PluginState};
 
@@ -833,6 +1439,14 @@ mod tests {
             Ok(value) => value,
             Err(err) => panic!("unexpected error: {err}"),
         }
+    }
+
+    fn temp_data_dir(tag: &str) -> std::path::PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("sunrise-voting-test-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        dir
     }
 
     fn test_secret() -> SecretKey {
@@ -1124,8 +1738,96 @@ mod tests {
     }
 
     #[test]
+    fn offline_queue_drains_and_trigger_party() {
+        let service = VotingService::new(test_secret());
+        ok(service.queue_offline_reward(
+            "Alice",
+            vec![VoteReward {
+                name: "coins".to_owned(),
+                amount: 25,
+            }],
+            100,
+        ));
+        ok(service.queue_offline_reward("Bob", Vec::new(), 100));
+        assert_eq!(service.panel_snapshot().offline_pending, 2);
+        let drained = service.drain_offline_for("alice");
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].rewards[0].amount, 25);
+        assert_eq!(service.panel_snapshot().offline_pending, 1);
+        let count = service.trigger_party();
+        assert_eq!(count, 1);
+        assert_eq!(service.clear_offline_queue(), 1);
+        assert_eq!(service.panel_snapshot().offline_pending, 0);
+        let store = MemoryConfigStore::new();
+        let config = VotingConfig {
+            rewards: vec![VoteReward {
+                name: "gems".to_owned(),
+                amount: 5,
+            }],
+            party_goal: 10,
+            max_skew_ms: 60_000,
+            offline_queue_enabled: false,
+        };
+        ok(save_config(&store, &config));
+        assert_eq!(ok(load_config(&store)), config);
+        service.replace_config(config);
+        assert!(
+            service
+                .queue_offline_reward("Alice", Vec::new(), 1)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn crash_restart_restores_votes_streaks_rewards_and_queue() {
+        let dir =
+            std::env::temp_dir().join(format!("sunrise-voting-restart-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        ok(std::fs::create_dir_all(&dir));
+        let service = VotingService::new(test_secret());
+        service.set_data_dir(dir.clone());
+        ok(service.submit_vote(
+            &signed_body("Alice", "persist-1", 10_000),
+            Transport::Https,
+            10_000,
+        ));
+        ok(service.queue_offline_reward(
+            "Alice",
+            vec![VoteReward {
+                name: "coins".to_owned(),
+                amount: 100,
+            }],
+            10_000,
+        ));
+        ok(service.persist_state());
+
+        let restarted = VotingService::new(test_secret());
+        restarted.set_data_dir(dir.clone());
+        assert!(ok(restarted.load_state()));
+        let voter = ok(restarted.voter("Alice").ok_or("missing voter"));
+        assert_eq!(voter.votes, 1);
+        assert_eq!(voter.streak_days, 1);
+        assert_eq!(restarted.panel_snapshot().total_votes, 1);
+        assert_eq!(restarted.panel_snapshot().offline_pending, 1);
+        assert_eq!(
+            restarted
+                .submit_vote(
+                    &signed_body("Alice", "persist-1", 10_000),
+                    Transport::Https,
+                    10_000
+                )
+                .unwrap_err_ok(),
+            VoteRejection::ReplayedNonce
+        );
+        assert_eq!(restarted.drain_offline_for("Alice").len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn enable_disable_round_trip() {
+        let dir = temp_data_dir("roundtrip");
         let mut host = LiveServerHost::new();
+        host.server_mut().set_data_dir(dir.clone());
         let mut manager = PluginManager::new();
         assert!(
             manager
@@ -1135,5 +1837,6 @@ mod tests {
         assert!(manager.enable_plugin(PLUGIN_NAME, &mut host).is_ok());
         assert_eq!(manager.state(PLUGIN_NAME), Some(&PluginState::Enabled));
         assert!(manager.disable_plugin(PLUGIN_NAME, &mut host).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

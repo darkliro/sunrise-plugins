@@ -3,24 +3,85 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sunrise_plugin_sdk::admin_panel::{PanelDescriptor, PanelWidget};
+use sunrise_plugin_sdk::brigadier::ArgumentType;
 use sunrise_plugin_sdk::command::{ArgSpec, CommandContext, CommandSpec};
 use sunrise_plugin_sdk::component::Component;
+use sunrise_plugin_sdk::config::ConfigStore;
 use sunrise_plugin_sdk::error::SdkResult;
+use sunrise_plugin_sdk::event::EventPriority;
+use sunrise_plugin_sdk::events::block::BlockBreakEvent;
+use sunrise_plugin_sdk::events::inventory::CraftItemEvent;
 use sunrise_plugin_sdk::identity::PlayerId;
 use sunrise_plugin_sdk::plugin::{ApiVersion, CommandResult, PluginMeta};
 use sunrise_plugin_sdk::prelude::{Plugin, PluginContext};
 
 pub const PLUGIN_NAME: &str = "sunrise-skills";
+pub const ADMIN_PERMISSION: &str = "sunrise.skills.admin";
+pub const CONFIG_PATH: &str = "skills.toml";
+pub const STATE_FILE: &str = "skills-state.json";
+const STATE_VERSION: u32 = 1;
 pub const MAX_LEVEL: u32 = 100;
 pub const MAX_GRANT_XP: u64 = 10_000;
+pub const MAX_TOTAL_XP: u64 = 1_000_000_000_000;
 pub const SKILLS_PREFIX: &str = "[Skills]";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+mod storage;
+use crate::storage::{atomic_write, confined_read_path, confined_write_path};
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SkillsConfig {
+    pub xp_multiplier_percent: u64,
+    pub perk_bonus_enabled: bool,
+}
+
+impl Default for SkillsConfig {
+    fn default() -> Self {
+        Self {
+            xp_multiplier_percent: 100,
+            perk_bonus_enabled: true,
+        }
+    }
+}
+
+impl SkillsConfig {
+    #[must_use]
+    pub fn normalized(mut self) -> Self {
+        self.xp_multiplier_percent = self.xp_multiplier_percent.clamp(1, 1_000);
+        self
+    }
+}
+
+pub fn load_config(store: &dyn ConfigStore) -> SdkResult<SkillsConfig> {
+    match store.load_raw(CONFIG_PATH)? {
+        Some(raw) => toml::from_str::<SkillsConfig>(&raw)
+            .map(SkillsConfig::normalized)
+            .map_err(|err| {
+                sunrise_plugin_sdk::error::SdkError::ConfigError(format!(
+                    "invalid {CONFIG_PATH}: {err}"
+                ))
+            }),
+        None => Ok(SkillsConfig::default().normalized()),
+    }
+}
+
+pub fn save_config(store: &dyn ConfigStore, config: &SkillsConfig) -> SdkResult<()> {
+    let normalized = config.clone().normalized();
+    let raw = toml::to_string(&normalized).map_err(|err| {
+        sunrise_plugin_sdk::error::SdkError::ConfigError(format!(
+            "failed to render {CONFIG_PATH}: {err}"
+        ))
+    })?;
+    store.save_raw(CONFIG_PATH, &raw)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Skill {
     Mining,
@@ -81,6 +142,7 @@ pub enum SkillError {
     UnknownSkill,
     ZeroXp,
     XpTooLarge,
+    InvalidAmount,
 }
 
 impl fmt::Display for SkillError {
@@ -89,6 +151,7 @@ impl fmt::Display for SkillError {
             Self::UnknownSkill => f.write_str("unknown skill"),
             Self::ZeroXp => f.write_str("xp grant must be greater than zero"),
             Self::XpTooLarge => write!(f, "xp grant exceeds {MAX_GRANT_XP} per call"),
+            Self::InvalidAmount => f.write_str("xp amount must be a positive integer"),
         }
     }
 }
@@ -201,6 +264,75 @@ pub const fn passive_bonus_percent(skill: Skill, level: u32) -> u32 {
     }
 }
 
+/// Maps a broken block material key to the skill that gains XP from it.
+#[must_use]
+pub fn skill_for_block(material_key: &str) -> Option<Skill> {
+    let key = material_key.to_ascii_lowercase();
+    if key.ends_with("_log") || key.ends_with("_wood") || key.ends_with("_stem") {
+        return Some(Skill::Woodcutting);
+    }
+    if key.contains("ore")
+        || matches!(
+            key.as_str(),
+            "stone"
+                | "deepslate"
+                | "cobblestone"
+                | "andesite"
+                | "granite"
+                | "diorite"
+                | "netherrack"
+                | "ancient_debris"
+                | "basalt"
+                | "tuff"
+                | "calcite"
+        )
+    {
+        return Some(Skill::Mining);
+    }
+    if matches!(
+        key.as_str(),
+        "wheat"
+            | "carrots"
+            | "potatoes"
+            | "beetroots"
+            | "melon"
+            | "pumpkin"
+            | "sugar_cane"
+            | "sweet_berry_bush"
+            | "pumpkin_stem"
+            | "melon_stem"
+    ) {
+        return Some(Skill::Herbalism);
+    }
+    None
+}
+
+/// Maps a crafted result material key to the skill that gains XP from crafting it.
+#[must_use]
+pub fn skill_for_crafted(material_key: &str) -> Option<Skill> {
+    let key = material_key.to_ascii_lowercase();
+    if key.ends_with("_planks") || key == "stick" || key == "crafting_table" {
+        return Some(Skill::Woodcutting);
+    }
+    if key == "bread" || key == "cookie" || key == "cake" || key == "golden_apple" {
+        return Some(Skill::Herbalism);
+    }
+    None
+}
+
+fn base_xp_for_block(material_key: &str) -> u64 {
+    let key = material_key.to_ascii_lowercase();
+    if key.contains("ore") || key == "ancient_debris" {
+        12
+    } else if key.ends_with("_log") || key.ends_with("_wood") {
+        8
+    } else if key.starts_with("wheat") || key == "carrots" || key == "potatoes" {
+        4
+    } else {
+        6
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct SkillProgress {
     pub player: PlayerId,
@@ -237,34 +369,202 @@ pub struct SkillPanelSnapshot {
     pub level_ups: u64,
     pub highest_level: u32,
     pub per_skill_xp: BTreeMap<Skill, u64>,
+    pub perks_active: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct StoredState {
+    #[serde(default)]
+    version: u32,
+    #[serde(default)]
+    players: BTreeMap<PlayerId, BTreeMap<Skill, u64>>,
+    #[serde(default)]
+    total_grants: u64,
+    #[serde(default)]
+    level_ups: u64,
 }
 
 struct SkillsState {
     players: BTreeMap<PlayerId, BTreeMap<Skill, u64>>,
     total_grants: u64,
     level_ups: u64,
+    xp_multiplier_percent: u64,
+    perk_bonus_enabled: bool,
     revision: u64,
 }
 
 pub struct SkillsService {
     state: Mutex<SkillsState>,
+    data_dir: Mutex<Option<PathBuf>>,
+    write_lock: Arc<Mutex<()>>,
+    last_written_revision: Arc<Mutex<u64>>,
 }
 
 impl SkillsService {
     #[must_use]
     pub fn new() -> Self {
+        let config = SkillsConfig::default();
         Self {
             state: Mutex::new(SkillsState {
                 players: BTreeMap::new(),
                 total_grants: 0,
                 level_ups: 0,
+                xp_multiplier_percent: config.xp_multiplier_percent,
+                perk_bonus_enabled: config.perk_bonus_enabled,
                 revision: 0,
             }),
+            data_dir: Mutex::new(None),
+            write_lock: Arc::new(Mutex::new(())),
+            last_written_revision: Arc::new(Mutex::new(0)),
         }
+    }
+
+    pub fn set_data_dir(&self, dir: PathBuf) {
+        *self.data_dir.lock().unwrap_or_else(PoisonError::into_inner) = Some(dir);
     }
 
     fn lock(&self) -> MutexGuard<'_, SkillsState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    #[must_use]
+    pub fn config(&self) -> SkillsConfig {
+        let state = self.lock();
+        SkillsConfig {
+            xp_multiplier_percent: state.xp_multiplier_percent,
+            perk_bonus_enabled: state.perk_bonus_enabled,
+        }
+        .normalized()
+    }
+
+    pub fn replace_config(&self, config: SkillsConfig) {
+        let config = config.normalized();
+        let mut state = self.lock();
+        state.xp_multiplier_percent = config.xp_multiplier_percent;
+        state.perk_bonus_enabled = config.perk_bonus_enabled;
+        state.revision = state.revision.saturating_add(1);
+    }
+
+    pub fn reload_config(&self, store: &dyn ConfigStore) -> SdkResult<SkillsConfig> {
+        let config = load_config(store)?;
+        self.replace_config(config.clone());
+        Ok(config)
+    }
+
+    pub fn persist_config(&self, store: &dyn ConfigStore) -> SdkResult<()> {
+        save_config(store, &self.config())
+    }
+
+    fn state_snapshot(&self) -> Option<(PathBuf, u64, StoredState)> {
+        let dir = self
+            .data_dir
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()?;
+        let state = self.lock();
+        Some((
+            dir,
+            state.revision,
+            StoredState {
+                version: STATE_VERSION,
+                players: state.players.clone(),
+                total_grants: state.total_grants,
+                level_ups: state.level_ups,
+            },
+        ))
+    }
+
+    /// Restores per-player skill XP and counters after a crash or restart.
+    pub fn load_state(&self) -> Result<bool, String> {
+        let Some(dir) = self
+            .data_dir
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+        else {
+            return Ok(false);
+        };
+        let path = confined_read_path(&dir, Path::new(STATE_FILE))
+            .map_err(|err| format!("resolve {STATE_FILE}: {err}"))?;
+        if !path.exists() {
+            return Ok(false);
+        }
+        let bytes =
+            std::fs::read(&path).map_err(|err| format!("read {}: {err}", path.display()))?;
+        let stored: StoredState =
+            serde_json::from_slice(&bytes).map_err(|err| format!("parse {STATE_FILE}: {err}"))?;
+        if stored.version != STATE_VERSION {
+            return Err(format!(
+                "unsupported {STATE_FILE} version {} (expected {STATE_VERSION})",
+                stored.version
+            ));
+        }
+        let mut players = BTreeMap::new();
+        for (player, skills) in stored.players {
+            let capped: BTreeMap<Skill, u64> = skills
+                .into_iter()
+                .map(|(skill, xp)| (skill, xp.min(MAX_TOTAL_XP)))
+                .collect();
+            if !capped.is_empty() {
+                players.insert(player, capped);
+            }
+        }
+        let mut state = self.lock();
+        state.players = players;
+        state.total_grants = stored.total_grants;
+        state.level_ups = stored.level_ups;
+        state.revision = state.revision.saturating_add(1);
+        Ok(true)
+    }
+
+    /// Atomically persists skill state without holding the state mutex.
+    pub fn persist_state(&self) -> Result<(), String> {
+        let Some((dir, revision, stored)) = self.state_snapshot() else {
+            return Ok(());
+        };
+        let _guard = self
+            .write_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut last = self
+            .last_written_revision
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if revision < *last {
+            return Ok(());
+        }
+        let bytes =
+            serde_json::to_vec(&stored).map_err(|err| format!("serialize {STATE_FILE}: {err}"))?;
+        let path = confined_write_path(&dir, Path::new(STATE_FILE))
+            .map_err(|err| format!("resolve {STATE_FILE}: {err}"))?;
+        atomic_write(&path, &bytes).map_err(|err| format!("write {}: {err}", path.display()))?;
+        *last = revision;
+        Ok(())
+    }
+
+    /// Persists state on a background thread off the tick/event path.
+    pub fn persist_state_async(&self) {
+        let Some((dir, revision, stored)) = self.state_snapshot() else {
+            return;
+        };
+        let write_lock = Arc::clone(&self.write_lock);
+        let last_written = Arc::clone(&self.last_written_revision);
+        std::thread::spawn(move || {
+            let _guard = write_lock.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut last = last_written.lock().unwrap_or_else(PoisonError::into_inner);
+            if revision < *last {
+                return;
+            }
+            let Ok(bytes) = serde_json::to_vec(&stored) else {
+                return;
+            };
+            let Ok(path) = confined_write_path(&dir, Path::new(STATE_FILE)) else {
+                return;
+            };
+            if atomic_write(&path, &bytes).is_ok() {
+                *last = revision;
+            }
+        });
     }
 
     pub fn grant_xp(
@@ -279,29 +579,137 @@ impl SkillsService {
         if amount > MAX_GRANT_XP {
             return Err(SkillError::XpTooLarge);
         }
-        let mut state = self.lock();
-        let total_xp = {
-            let skills = state.players.entry(player).or_default();
-            let total = skills.entry(skill).or_insert(0);
-            *total = total.saturating_add(amount);
-            *total
+        let progress = {
+            let mut state = self.lock();
+            let total_xp = {
+                let skills = state.players.entry(player).or_default();
+                let total = skills.entry(skill).or_insert(0);
+                *total = total.saturating_add(amount).min(MAX_TOTAL_XP);
+                *total
+            };
+            let (old_level, _) = level_from_xp(total_xp.saturating_sub(amount));
+            let (new_level, progress) = level_from_xp(total_xp);
+            let levels_gained = new_level.saturating_sub(old_level);
+            state.total_grants = state.total_grants.saturating_add(1);
+            state.level_ups = state.level_ups.saturating_add(u64::from(levels_gained));
+            state.revision = state.revision.saturating_add(1);
+            SkillProgress {
+                player,
+                skill,
+                level: new_level,
+                xp: total_xp,
+                xp_within_level: progress,
+                xp_to_next: xp_to_next_level(new_level),
+                leveled_up: levels_gained > 0,
+                levels_gained,
+            }
         };
-        let (old_level, _) = level_from_xp(total_xp.saturating_sub(amount));
-        let (new_level, progress) = level_from_xp(total_xp);
-        let levels_gained = new_level.saturating_sub(old_level);
-        state.total_grants = state.total_grants.saturating_add(1);
-        state.level_ups = state.level_ups.saturating_add(u64::from(levels_gained));
-        state.revision = state.revision.saturating_add(1);
-        Ok(SkillProgress {
-            player,
-            skill,
-            level: new_level,
-            xp: total_xp,
-            xp_within_level: progress,
-            xp_to_next: xp_to_next_level(new_level),
-            leveled_up: levels_gained > 0,
-            levels_gained,
-        })
+        self.persist_state_async();
+        Ok(progress)
+    }
+
+    /// Sets a player's exact skill XP (admin override), returning the resulting progress.
+    pub fn set_xp(
+        &self,
+        player: PlayerId,
+        skill: Skill,
+        total_xp: u64,
+    ) -> Result<SkillProgress, SkillError> {
+        let capped = total_xp.min(MAX_TOTAL_XP);
+        let progress = {
+            let mut state = self.lock();
+            let previous = state
+                .players
+                .get(&player)
+                .and_then(|skills| skills.get(&skill))
+                .copied()
+                .unwrap_or(0);
+            let old_level = level_from_xp(previous).0;
+            state
+                .players
+                .entry(player)
+                .or_default()
+                .insert(skill, capped);
+            let (new_level, progress) = level_from_xp(capped);
+            let levels_gained = new_level.saturating_sub(old_level);
+            state.level_ups = state.level_ups.saturating_add(u64::from(levels_gained));
+            state.revision = state.revision.saturating_add(1);
+            SkillProgress {
+                player,
+                skill,
+                level: new_level,
+                xp: capped,
+                xp_within_level: progress,
+                xp_to_next: xp_to_next_level(new_level),
+                leveled_up: levels_gained > 0,
+                levels_gained,
+            }
+        };
+        self.persist_state_async();
+        Ok(progress)
+    }
+
+    /// Removes all skill XP for `player`, returning whether any data was removed.
+    pub fn reset_player(&self, player: PlayerId) -> bool {
+        let removed = {
+            let mut state = self.lock();
+            let removed = state.players.remove(&player).is_some();
+            if removed {
+                state.revision = state.revision.saturating_add(1);
+            }
+            removed
+        };
+        if removed {
+            self.persist_state_async();
+        }
+        removed
+    }
+
+    /// Percentage XP bonus from passive perks for `player`'s current level in `skill`.
+    #[must_use]
+    pub fn perk_bonus_percent(&self, player: PlayerId, skill: Skill) -> u32 {
+        let state = self.lock();
+        if !state.perk_bonus_enabled {
+            return 0;
+        }
+        let xp = state
+            .players
+            .get(&player)
+            .and_then(|skills| skills.get(&skill))
+            .copied()
+            .unwrap_or(0);
+        let (level, _) = level_from_xp(xp);
+        passive_bonus_percent(skill, level)
+    }
+
+    /// Applies config multiplier and passive perk bonus, then grants the resulting XP.
+    pub fn hook_xp(&self, player: PlayerId, skill: Skill, base_xp: u64) -> Option<SkillProgress> {
+        if base_xp == 0 {
+            return None;
+        }
+        let (multiplier, bonus) = {
+            let state = self.lock();
+            let multiplier = state.xp_multiplier_percent.max(1);
+            let bonus = if state.perk_bonus_enabled {
+                let xp = state
+                    .players
+                    .get(&player)
+                    .and_then(|skills| skills.get(&skill))
+                    .copied()
+                    .unwrap_or(0);
+                let (level, _) = level_from_xp(xp);
+                u64::from(passive_bonus_percent(skill, level))
+            } else {
+                0
+            };
+            (multiplier, bonus)
+        };
+        let numerator = base_xp
+            .saturating_mul(multiplier)
+            .saturating_mul(100 + bonus);
+        let scaled = numerator.saturating_add(9_999) / 10_000;
+        let amount = scaled.clamp(1, MAX_GRANT_XP);
+        self.grant_xp(player, skill, amount).ok()
     }
 
     #[must_use]
@@ -372,12 +780,16 @@ impl SkillsService {
             Skill::ALL.iter().map(|skill| (*skill, 0)).collect();
         let mut total_xp = 0u64;
         let mut highest_level = 0u32;
+        let mut perks_active = 0usize;
         for skills in state.players.values() {
             for (skill, xp) in skills {
                 *per_skill_xp.entry(*skill).or_insert(0) += *xp;
                 total_xp = total_xp.saturating_add(*xp);
                 let (level, _) = level_from_xp(*xp);
                 highest_level = highest_level.max(level);
+                if state.perk_bonus_enabled {
+                    perks_active += active_perks(*skill, level).len();
+                }
             }
         }
         SkillPanelSnapshot {
@@ -388,6 +800,7 @@ impl SkillsService {
             level_ups: state.level_ups,
             highest_level,
             per_skill_xp,
+            perks_active,
         }
     }
 
@@ -412,6 +825,7 @@ impl SkillsService {
                 PanelWidget::metric("total_xp", snapshot.total_xp as f64),
                 PanelWidget::metric("level_ups", snapshot.level_ups as f64),
                 PanelWidget::metric("highest_level", f64::from(snapshot.highest_level)),
+                PanelWidget::metric("perks_active", snapshot.perks_active as f64),
                 PanelWidget::log(lines),
             ])
     }
@@ -527,37 +941,269 @@ fn handle_mctop_command(
     CommandResult::Ok(Some(message))
 }
 
+fn resolve_player(
+    server: &dyn sunrise_plugin_sdk::prelude::ServerContext,
+    raw: &str,
+) -> Option<PlayerId> {
+    server
+        .player_by_name(raw)
+        .or_else(|| server.offline_player_by_name(raw).map(|player| player.id()))
+}
+
+fn handle_skills_admin_command(
+    service: &SkillsService,
+    ctx: &CommandContext<'_>,
+    server: &mut dyn sunrise_plugin_sdk::prelude::ServerContext,
+    sink: &mut dyn sunrise_plugin_sdk::actor::MessageSink,
+) -> CommandResult {
+    let Some(sub) = ctx.args.first().map(String::as_str) else {
+        let usage = format!("{SKILLS_PREFIX} Usage: /skillsadmin <reload|grant|set|reset|status>");
+        sink.send_message(&usage);
+        return CommandResult::Usage(usage);
+    };
+    match sub {
+        "reload" => {
+            let store =
+                sunrise_plugin_sdk::config::ScopedConfigStore::new(server.config(), PLUGIN_NAME);
+            match service.reload_config(&store) {
+                Ok(config) => {
+                    let message = format!(
+                        "{SKILLS_PREFIX} Config reloaded: xp_multiplier={}% perks={}",
+                        config.xp_multiplier_percent, config.perk_bonus_enabled
+                    );
+                    sink.send_message(&message);
+                    CommandResult::Ok(Some(message))
+                }
+                Err(err) => {
+                    let message = format!("{SKILLS_PREFIX} Reload failed: {err}");
+                    sink.send_message(&message);
+                    CommandResult::Error(message)
+                }
+            }
+        }
+        "grant" | "set" => {
+            let (Some(raw_player), Some(raw_skill), Some(raw_amount)) =
+                (ctx.args.get(1), ctx.args.get(2), ctx.args.get(3))
+            else {
+                return CommandResult::Usage(format!(
+                    "/skillsadmin {sub} <player> <skill> <amount>"
+                ));
+            };
+            let Some(player) = resolve_player(server, raw_player) else {
+                let message = format!("{SKILLS_PREFIX} Unknown player '{raw_player}'.");
+                sink.send_message(&message);
+                return CommandResult::Error(message);
+            };
+            let skill = match raw_skill.parse::<Skill>() {
+                Ok(skill) => skill,
+                Err(err) => {
+                    let message = format!("{SKILLS_PREFIX} {err}");
+                    sink.send_message(&message);
+                    return CommandResult::Error(message);
+                }
+            };
+            let Ok(amount) = raw_amount.parse::<u64>() else {
+                let message = format!("{SKILLS_PREFIX} {}", SkillError::InvalidAmount);
+                sink.send_message(&message);
+                return CommandResult::Error(message);
+            };
+            let result = if sub == "grant" {
+                service.grant_xp(player, skill, amount).map(|progress| {
+                    format!(
+                        "{SKILLS_PREFIX} Granted {} xp to {} (now lvl {}, {} xp).",
+                        amount,
+                        skill.name(),
+                        progress.level,
+                        progress.xp
+                    )
+                })
+            } else {
+                service.set_xp(player, skill, amount).map(|progress| {
+                    format!(
+                        "{SKILLS_PREFIX} Set {} to {} xp for player (lvl {}).",
+                        skill.name(),
+                        progress.xp,
+                        progress.level
+                    )
+                })
+            };
+            match result {
+                Ok(message) => {
+                    sink.send_message(&message);
+                    CommandResult::Ok(Some(message))
+                }
+                Err(err) => {
+                    let message = format!("{SKILLS_PREFIX} {err}");
+                    sink.send_message(&message);
+                    CommandResult::Error(message)
+                }
+            }
+        }
+        "reset" => {
+            let Some(raw_player) = ctx.args.get(1) else {
+                return CommandResult::Usage("/skillsadmin reset <player>".to_owned());
+            };
+            let Some(player) = resolve_player(server, raw_player) else {
+                let message = format!("{SKILLS_PREFIX} Unknown player '{raw_player}'.");
+                sink.send_message(&message);
+                return CommandResult::Error(message);
+            };
+            let removed = service.reset_player(player);
+            let message = if removed {
+                format!("{SKILLS_PREFIX} Reset all skills for {raw_player}.")
+            } else {
+                format!("{SKILLS_PREFIX} {raw_player} had no skill data.")
+            };
+            sink.send_message(&message);
+            CommandResult::Ok(Some(message))
+        }
+        "status" => {
+            let snapshot = service.panel_snapshot();
+            let message = format!(
+                "{SKILLS_PREFIX} players={} total_xp={} grants={} level_ups={} highest_level={}",
+                snapshot.players,
+                snapshot.total_xp,
+                snapshot.total_grants,
+                snapshot.level_ups,
+                snapshot.highest_level
+            );
+            sink.send_message(&message);
+            CommandResult::Ok(Some(message))
+        }
+        other => {
+            let usage = format!("{SKILLS_PREFIX} Unknown subcommand '{other}'.");
+            sink.send_message(&usage);
+            CommandResult::Usage(usage)
+        }
+    }
+}
+
+fn register_commands(ctx: &mut PluginContext<'_>, service: Arc<SkillsService>) -> SdkResult<()> {
+    let skills_service = Arc::clone(&service);
+    ctx.register_command(
+        CommandSpec::new("skills")
+            .description("Show your RPG skill levels")
+            .usage("/skills"),
+        Box::new(move |command_ctx, _server, sink| {
+            handle_skills_command(&skills_service, command_ctx, sink)
+        }),
+    )?;
+    let top_service = Arc::clone(&service);
+    ctx.register_command(
+        CommandSpec::new("mctop")
+            .description("Show the skill leaderboard")
+            .usage("/mctop [skill]")
+            .arg(ArgSpec::optional("skill")),
+        Box::new(move |command_ctx, _server, sink| {
+            handle_mctop_command(&top_service, command_ctx, sink)
+        }),
+    )?;
+    let admin_service = Arc::clone(&service);
+    ctx.register_command(
+        CommandSpec::new("skillsadmin")
+            .permission(ADMIN_PERMISSION)
+            .description("Manage skills config, xp and resets")
+            .usage("/skillsadmin <reload|grant|set|reset|status>")
+            .subcommand(CommandSpec::new("reload"))
+            .subcommand(
+                CommandSpec::new("grant")
+                    .arg(ArgSpec::required("player").with_type(ArgumentType::Word))
+                    .arg(ArgSpec::required("skill").with_type(ArgumentType::Word))
+                    .arg(ArgSpec::required("amount")),
+            )
+            .subcommand(
+                CommandSpec::new("set")
+                    .arg(ArgSpec::required("player").with_type(ArgumentType::Word))
+                    .arg(ArgSpec::required("skill").with_type(ArgumentType::Word))
+                    .arg(ArgSpec::required("amount")),
+            )
+            .subcommand(
+                CommandSpec::new("reset")
+                    .arg(ArgSpec::required("player").with_type(ArgumentType::Word)),
+            )
+            .subcommand(CommandSpec::new("status")),
+        Box::new(move |command_ctx, server, sink| {
+            handle_skills_admin_command(&admin_service, command_ctx, server, sink)
+        }),
+    )?;
+    Ok(())
+}
+
+fn register_events(ctx: &mut PluginContext<'_>, service: Arc<SkillsService>) {
+    let break_service = Arc::clone(&service);
+    ctx.subscribe::<BlockBreakEvent>(EventPriority::Normal, move |event, _server| {
+        if event.cancelled {
+            return;
+        }
+        let key = event.block.material.key().key().to_owned();
+        if let Some(skill) = skill_for_block(&key) {
+            let base = base_xp_for_block(&key);
+            let _ = break_service.hook_xp(event.player, skill, base);
+        }
+    });
+    ctx.subscribe::<CraftItemEvent>(EventPriority::Normal, move |event, _server| {
+        if event.cancelled {
+            return;
+        }
+        let Some(result) = event.result.as_ref() else {
+            return;
+        };
+        let key = result.material.key().key().to_owned();
+        if let Some(skill) = skill_for_crafted(&key) {
+            let _ = service.hook_xp(event.player, skill, 3);
+        }
+    });
+}
+
 impl Plugin for SunriseSkillsPlugin {
     fn meta(&self) -> &PluginMeta {
         &self.meta
     }
 
     fn on_enable(&mut self, ctx: &mut PluginContext<'_>) -> SdkResult<()> {
-        let skills_service = Arc::clone(&self.service);
-        ctx.register_command(
-            CommandSpec::new("skills")
-                .description("Show your RPG skill levels")
-                .usage("/skills"),
-            Box::new(move |command_ctx, _server, sink| {
-                handle_skills_command(&skills_service, command_ctx, sink)
-            }),
-        )?;
-        let top_service = Arc::clone(&self.service);
-        ctx.register_command(
-            CommandSpec::new("mctop")
-                .description("Show the skill leaderboard")
-                .usage("/mctop [skill]")
-                .arg(ArgSpec::optional("skill")),
-            Box::new(move |command_ctx, _server, sink| {
-                handle_mctop_command(&top_service, command_ctx, sink)
-            }),
-        )?;
+        let config_result = {
+            let store = ctx.config();
+            let loaded = load_config(&store);
+            if !store.exists(CONFIG_PATH) {
+                let config = SkillsConfig::default().normalized();
+                save_config(&store, &config)?;
+                Ok(config)
+            } else {
+                loaded
+            }
+        };
+        match config_result {
+            Ok(config) => self.service.replace_config(config),
+            Err(err) => ctx.logger().warn(
+                PLUGIN_NAME,
+                &format!("failed to load config, using defaults: {err}"),
+            ),
+        }
+        self.service.set_data_dir(ctx.data_dir());
+        if let Err(err) = self.service.load_state() {
+            ctx.logger()
+                .warn(PLUGIN_NAME, &format!("failed to load state: {err}"));
+        }
+        register_commands(ctx, Arc::clone(&self.service))?;
+        register_events(ctx, Arc::clone(&self.service));
         ctx.register_service(Arc::clone(&self.service))?;
         ctx.logger().info(PLUGIN_NAME, "enabled");
         Ok(())
     }
 
     fn on_disable(&mut self, ctx: &mut PluginContext<'_>) -> SdkResult<()> {
+        let persist_result = {
+            let store = ctx.config();
+            self.service.persist_config(&store)
+        };
+        if let Err(err) = persist_result {
+            ctx.logger()
+                .warn(PLUGIN_NAME, &format!("failed to persist config: {err}"));
+        }
+        if let Err(err) = self.service.persist_state() {
+            ctx.logger()
+                .warn(PLUGIN_NAME, &format!("failed to persist state: {err}"));
+        }
         ctx.logger().info(PLUGIN_NAME, "disabled");
         Ok(())
     }
@@ -579,14 +1225,29 @@ mod tests {
             }
         }
     }
+    use sunrise_plugin_sdk::config::MemoryConfigStore;
+    use sunrise_plugin_sdk::event::dispatch_event;
+    use sunrise_plugin_sdk::events::block::BlockBreakEvent;
+    use sunrise_plugin_sdk::identity::WorldId;
+    use sunrise_plugin_sdk::item::MaterialId;
     use sunrise_plugin_sdk::live_host::LiveServerHost;
     use sunrise_plugin_sdk::manager::{PluginManager, PluginState};
+    use sunrise_plugin_sdk::spatial::BlockPos;
+    use sunrise_plugin_sdk::world::BlockState;
 
     fn ok<T, E: fmt::Display>(result: Result<T, E>) -> T {
         match result {
             Ok(value) => value,
             Err(err) => panic!("unexpected error: {err}"),
         }
+    }
+
+    fn temp_data_dir(tag: &str) -> std::path::PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("sunrise-skills-test-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        dir
     }
 
     #[test]
@@ -680,8 +1341,90 @@ mod tests {
     }
 
     #[test]
-    fn enable_disable_round_trip() {
+    fn config_admin_ops_and_perk_bonus() {
+        let service = SkillsService::new();
+        let player = PlayerId::new(11);
+        ok(service.set_xp(player, Skill::Mining, 10_000));
+        assert!(service.perk_bonus_percent(player, Skill::Mining) > 0);
+        let before = service.skill_xp(player, Skill::Mining);
+        let progress = ok(service
+            .hook_xp(player, Skill::Mining, 10)
+            .ok_or("expected progress"));
+        assert!(progress.xp > before + 10);
+        assert!(service.reset_player(player));
+        assert!(!service.reset_player(player));
+        let store = MemoryConfigStore::new();
+        let config = SkillsConfig {
+            xp_multiplier_percent: 250,
+            perk_bonus_enabled: false,
+        };
+        ok(save_config(&store, &config));
+        assert_eq!(ok(load_config(&store)), config);
+        ok(service.reload_config(&store));
+        assert_eq!(service.perk_bonus_percent(player, Skill::Mining), 0);
+        let progress = ok(service
+            .hook_xp(player, Skill::Mining, 10)
+            .ok_or("expected progress"));
+        assert_eq!(progress.xp, 25);
+        assert_eq!(skill_for_block("oak_log"), Some(Skill::Woodcutting));
+        assert_eq!(skill_for_block("diamond_ore"), Some(Skill::Mining));
+        assert_eq!(skill_for_block("wheat"), Some(Skill::Herbalism));
+        assert!(skill_for_block("glass").is_none());
+    }
+
+    #[test]
+    fn crash_restart_restores_skill_xp() {
+        let dir =
+            std::env::temp_dir().join(format!("sunrise-skills-restart-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        ok(std::fs::create_dir_all(&dir));
+        let service = SkillsService::new();
+        service.set_data_dir(dir.clone());
+        let player = PlayerId::new(5);
+        ok(service.grant_xp(player, Skill::Mining, 500));
+        ok(service.grant_xp(player, Skill::Fishing, 120));
+        ok(service.persist_state());
+        let restarted = SkillsService::new();
+        restarted.set_data_dir(dir.clone());
+        assert!(ok(restarted.load_state()));
+        assert_eq!(restarted.skill_xp(player, Skill::Mining), 500);
+        assert_eq!(restarted.skill_xp(player, Skill::Fishing), 120);
+        assert_eq!(restarted.panel_snapshot().total_xp, 620);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn block_break_hook_grants_skill_xp() {
+        let dir = temp_data_dir("block_break_hook_grants_skill_xp");
         let mut host = LiveServerHost::new();
+        host.server_mut().set_data_dir(dir.clone());
+        let mut manager = PluginManager::new();
+        let plugin = SunriseSkillsPlugin::new();
+        let service = plugin.service();
+        assert!(manager.register(Box::new(plugin)).is_ok());
+        assert!(manager.enable_plugin(PLUGIN_NAME, &mut host).is_ok());
+        let world = ok(WorldId::new("overworld"));
+        let player = PlayerId::new(3);
+        let mut event = BlockBreakEvent {
+            pos: BlockPos::new(0, 64, 0),
+            world,
+            block: BlockState::new(MaterialId::vanilla("stone")),
+            player,
+            drop_items: true,
+            exp_to_drop: 0,
+            cancelled: false,
+        };
+        ok(dispatch_event(&mut host, &mut event));
+        assert!(service.skill_xp(player, Skill::Mining) > 0);
+        assert!(manager.disable_plugin(PLUGIN_NAME, &mut host).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn enable_disable_round_trip() {
+        let dir = temp_data_dir("roundtrip");
+        let mut host = LiveServerHost::new();
+        host.server_mut().set_data_dir(dir.clone());
         let mut manager = PluginManager::new();
         assert!(
             manager
@@ -691,5 +1434,6 @@ mod tests {
         assert!(manager.enable_plugin(PLUGIN_NAME, &mut host).is_ok());
         assert_eq!(manager.state(PLUGIN_NAME), Some(&PluginState::Enabled));
         assert!(manager.disable_plugin(PLUGIN_NAME, &mut host).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -435,6 +435,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sunrise-plugin-sdk",
+ "toml",
 ]
 
 [[package]]
@@ -492,6 +493,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sunrise-plugin-sdk",
+ "toml",
 ]
 
 [[package]]
@@ -528,6 +530,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sunrise-plugin-sdk",
+ "toml",
 ]
 
 [[package]]
@@ -546,6 +549,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sunrise-plugin-sdk",
+ "toml",
 ]
 
 [[package]]
@@ -573,6 +577,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sunrise-plugin-sdk",
+ "toml",
 ]
 
 [[package]]
