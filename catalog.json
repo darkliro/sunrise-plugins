@@ -688,6 +688,66 @@
       "api": "0.2",
       "license": "PolyForm-Shield-1.0.0",
       "panel_snapshot": true
+    },
+    {
+      "id": "sunrise-webmap",
+      "name": "Sunrise Webmap",
+      "category": "world",
+      "categories": [
+        "world",
+        "ui"
+      ],
+      "description": "Per-world tile index, named markers, vanish-aware player pins and /webmap with panel export",
+      "repo": "https://github.com/darkliro/sunrise-plugins",
+      "version": "0.1.0",
+      "tag": "v0.1.0",
+      "release_url": "https://github.com/darkliro/sunrise-plugins/releases/tag/v0.1.0",
+      "smod_url": "https://github.com/darkliro/sunrise-plugins/releases/download/v0.1.0/sunrise-webmap-v0.1.0.smod",
+      "sha256": "e0c6b62c4396f068296f0f2ba0ae4a20135df8725a485aa380c4299aaff7d00c",
+      "sdk_tag": "v8.2.0",
+      "api": "0.2",
+      "license": "PolyForm-Shield-1.0.0",
+      "panel_snapshot": true
+    },
+    {
+      "id": "sunrise-anticheat",
+      "name": "Sunrise AntiCheat",
+      "category": "moderation",
+      "categories": [
+        "moderation",
+        "pvp"
+      ],
+      "description": "Deterministic movement and combat checks with VL decay, staff alerts, progressive actions and /ac",
+      "repo": "https://github.com/darkliro/sunrise-plugins",
+      "version": "0.1.0",
+      "tag": "v0.1.0",
+      "release_url": "https://github.com/darkliro/sunrise-plugins/releases/tag/v0.1.0",
+      "smod_url": "https://github.com/darkliro/sunrise-plugins/releases/download/v0.1.0/sunrise-anticheat-v0.1.0.smod",
+      "sha256": "ee7d842f9bb89ff306e1b5ae3001a30ed51e7a88242376e3020f6197085bb1f5",
+      "sdk_tag": "v8.2.0",
+      "api": "0.2",
+      "license": "PolyForm-Shield-1.0.0",
+      "panel_snapshot": true
+    },
+    {
+      "id": "sunrise-customitems",
+      "name": "Sunrise CustomItems",
+      "category": "gameplay",
+      "categories": [
+        "gameplay",
+        "building"
+      ],
+      "description": "Namespaced custom item and block registry with recipes, deterministic pack manifest SHA-256 and /citem",
+      "repo": "https://github.com/darkliro/sunrise-plugins",
+      "version": "0.1.0",
+      "tag": "v0.1.0",
+      "release_url": "https://github.com/darkliro/sunrise-plugins/releases/tag/v0.1.0",
+      "smod_url": "https://github.com/darkliro/sunrise-plugins/releases/download/v0.1.0/sunrise-customitems-v0.1.0.smod",
+      "sha256": "b06f4832772b8c2470174d7522a10a07f9fd8520d4f0cf62b6ebc3f9aaf11330",
+      "sdk_tag": "v8.2.0",
+      "api": "0.2",
+      "license": "PolyForm-Shield-1.0.0",
+      "panel_snapshot": true
     }
   ]
 }

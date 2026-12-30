@@ -1,6 +1,6 @@
 # Sunrise Plugins Catalog
 
-Central catalog for the official Sunrise native plugins (40 plugins). Machine-readable metadata for every plugin lives in [`catalog.json`](./catalog.json).
+Central catalog for the official Sunrise native plugins (43 plugins). Machine-readable metadata for every plugin lives in [`catalog.json`](./catalog.json).
 
 ## Plugins
 
@@ -46,12 +46,15 @@ Central catalog for the official Sunrise native plugins (40 plugins). Machine-re
 | <img src="https://raw.githubusercontent.com/darkliro/sunrise-plugins/main/sunrise-holograms/icon.png" width="32" height="32" alt="sunrise-holograms" /> | [sunrise-holograms](https://github.com/darkliro/sunrise-plugins/tree/main/sunrise-holograms) | decoration | Persistent multi-line and paginated holograms with placeholder support, world coordinates and /holo | 0.1.0 | [.smod](https://github.com/darkliro/sunrise-plugins/releases/download/v0.1.0/sunrise-holograms-v0.1.0.smod) |
 | <img src="https://raw.githubusercontent.com/darkliro/sunrise-plugins/main/sunrise-npcs/icon.png" width="32" height="32" alt="sunrise-npcs" /> | [sunrise-npcs](https://github.com/darkliro/sunrise-plugins/tree/main/sunrise-npcs) | decoration | Interactive NPCs with skin and pose metadata, dialogue lines, click-to-run commands and /npc | 0.1.0 | [.smod](https://github.com/darkliro/sunrise-plugins/releases/download/v0.1.0/sunrise-npcs-v0.1.0.smod) |
 | <img src="https://raw.githubusercontent.com/darkliro/sunrise-plugins/main/sunrise-tickets/icon.png" width="32" height="32" alt="sunrise-tickets" /> | [sunrise-tickets](https://github.com/darkliro/sunrise-plugins/tree/main/sunrise-tickets) | management | In-game support tickets with staff triage priority, status workflow and panel snapshot export | 0.1.0 | [.smod](https://github.com/darkliro/sunrise-plugins/releases/download/v0.1.0/sunrise-tickets-v0.1.0.smod) |
+| <img src="https://raw.githubusercontent.com/darkliro/sunrise-plugins/main/sunrise-webmap/icon.png" width="32" height="32" alt="sunrise-webmap" /> | [sunrise-webmap](https://github.com/darkliro/sunrise-plugins/tree/main/sunrise-webmap) | world | Per-world tile index, named markers, vanish-aware player pins and /webmap with panel export | 0.1.0 | [.smod](https://github.com/darkliro/sunrise-plugins/releases/download/v0.1.0/sunrise-webmap-v0.1.0.smod) |
+| <img src="https://raw.githubusercontent.com/darkliro/sunrise-plugins/main/sunrise-anticheat/icon.png" width="32" height="32" alt="sunrise-anticheat" /> | [sunrise-anticheat](https://github.com/darkliro/sunrise-plugins/tree/main/sunrise-anticheat) | moderation | Deterministic movement and combat checks with VL decay, staff alerts, progressive actions and /ac | 0.1.0 | [.smod](https://github.com/darkliro/sunrise-plugins/releases/download/v0.1.0/sunrise-anticheat-v0.1.0.smod) |
+| <img src="https://raw.githubusercontent.com/darkliro/sunrise-plugins/main/sunrise-customitems/icon.png" width="32" height="32" alt="sunrise-customitems" /> | [sunrise-customitems](https://github.com/darkliro/sunrise-plugins/tree/main/sunrise-customitems) | gameplay | Namespaced custom item and block registry with recipes, deterministic pack manifest SHA-256 and /citem | 0.1.0 | [.smod](https://github.com/darkliro/sunrise-plugins/releases/download/v0.1.0/sunrise-customitems-v0.1.0.smod) |
 
 ### Modded-Server Ops Suite
 
 The ops suite (`sunrise-spark`, `sunrise-chunkloaders`, `sunrise-banitem`, `sunrise-clearlag`, `sunrise-backups`) covers production server operation: profiling, chunk management, crash-item guarding, lag cleanup and scheduled backups. The 5 new P0 plugins (`sunrise-chat`, `sunrise-watchtower`, `sunrise-market`, `sunrise-combatlog`, `sunrise-miningworlds`) extend the catalog with chat, SRE watching, economy, combat tagging and mining worlds.
 
-The 17 gameplay and social plugins (`sunrise-discord`, `sunrise-clans`, `sunrise-friends`, `sunrise-mail`, `sunrise-voting`, `sunrise-skills`, `sunrise-jobs`, `sunrise-crates`, `sunrise-quests`, `sunrise-chestshop`, `sunrise-rtp`, `sunrise-graves`, `sunrise-backpacks`, `sunrise-sleep`, `sunrise-holograms`, `sunrise-npcs`, `sunrise-tickets`) are maintained in this monorepo and ship SDK 8.2.0 admin panel snapshot metadata.
+The 20 gameplay, social, world and moderation plugins (`sunrise-discord`, `sunrise-clans`, `sunrise-friends`, `sunrise-mail`, `sunrise-voting`, `sunrise-skills`, `sunrise-jobs`, `sunrise-crates`, `sunrise-quests`, `sunrise-chestshop`, `sunrise-rtp`, `sunrise-graves`, `sunrise-backpacks`, `sunrise-sleep`, `sunrise-holograms`, `sunrise-npcs`, `sunrise-tickets`, `sunrise-webmap`, `sunrise-anticheat`, `sunrise-customitems`) are maintained in this monorepo and ship SDK 8.2.0 admin panel snapshot metadata.
 
 Install any plugin by name with the Sunrise CLI (`v0.7.2`):
 
@@ -62,7 +65,7 @@ sunrise-plugin install <name>
 ## Compatibility
 
 - **Schema version:** 1
-- **SDK:** `v8.2.0` (`sdk: "8.2.0"`) — the 17 new gameplay/social plugins are built against `sdk_tag: "v8.2.0"`; the 5 upgraded ops plugins and 5 P0 plugins also use `sdk_tag: "v8.2.0"`; the 13 legacy plugins remain built against `sdk_tag: "v8.1.2"`
+- **SDK:** `v8.2.0` (`sdk: "8.2.0"`) — the 20 gameplay/social/world/moderation plugins are built against `sdk_tag: "v8.2.0"`; the 5 upgraded ops plugins and 5 P0 plugins also use `sdk_tag: "v8.2.0"`; the 13 legacy plugins remain built against `sdk_tag: "v8.1.2"`
 - **Bridge:** `v0.9.1`
 - **API:** `0.2`
 - **License:** PolyForm-Shield-1.0.0
@@ -77,7 +80,7 @@ Each entry in `catalog.json` exposes:
 - `repo`, `version`, `tag`, `release_url`
 - `smod_url`, `sha256`
 - `sdk_tag`, `api`, `license`
-- `categories` and `panel_snapshot` metadata on the 17 monorepo plugins (`sunrise-panel` renders their redacted snapshots read-only)
+- `categories` and `panel_snapshot` metadata on the 20 monorepo plugins (`sunrise-panel` renders their redacted snapshots read-only)
 
 Verify a downloaded plugin with:
 
