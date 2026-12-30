@@ -3,23 +3,37 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sunrise_plugin_sdk::admin_panel::{PanelDescriptor, PanelWidget};
 use sunrise_plugin_sdk::command::{ArgSpec, CommandContext, CommandSpec};
 use sunrise_plugin_sdk::component::Component;
+use sunrise_plugin_sdk::config::{ConfigStore, ScopedConfigStore};
 use sunrise_plugin_sdk::error::SdkResult;
-use sunrise_plugin_sdk::identity::PlayerId;
+use sunrise_plugin_sdk::event::EventPriority;
+use sunrise_plugin_sdk::events::player::{
+    InteractAction, PlayerInteractEvent, PlayerJoinEvent, PlayerMoveEvent, PlayerQuitEvent,
+};
+use sunrise_plugin_sdk::identity::{PlayerId, WorldId};
 use sunrise_plugin_sdk::plugin::{ApiVersion, CommandResult, PluginMeta};
-use sunrise_plugin_sdk::prelude::{Plugin, PluginContext};
+use sunrise_plugin_sdk::prelude::{Plugin, PluginContext, ServerContext};
+
+mod storage;
+use crate::storage::{atomic_write, confined_read_path, confined_write_path};
 
 pub const PLUGIN_NAME: &str = "sunrise-sleep";
+pub const ADMIN_PERMISSION: &str = "sunrise.sleep.admin";
+pub const CONFIG_PATH: &str = "sleep.toml";
+pub const STATE_FILE: &str = "sleep-state.json";
+const STATE_VERSION: u32 = 1;
 pub const SLEEP_PREFIX: &str = "[Sleep]";
 pub const DEFAULT_PERCENTAGE: u8 = 50;
 pub const MAX_MESSAGE_LEN: usize = 256;
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct SleepConfig {
     pub percentage: u8,
     pub allowed_worlds: Vec<String>,
@@ -65,6 +79,26 @@ impl SleepConfig {
             .iter()
             .any(|allowed| allowed == "*" || allowed.eq_ignore_ascii_case(world))
     }
+}
+
+pub fn load_config(store: &dyn ConfigStore) -> SdkResult<SleepConfig> {
+    match store.load_raw(CONFIG_PATH)? {
+        Some(raw) => toml::from_str::<SleepConfig>(&raw).map_err(|err| {
+            sunrise_plugin_sdk::error::SdkError::ConfigError(format!(
+                "invalid {CONFIG_PATH}: {err}"
+            ))
+        }),
+        None => Ok(SleepConfig::default()),
+    }
+}
+
+pub fn save_config(store: &dyn ConfigStore, config: &SleepConfig) -> SdkResult<()> {
+    let raw = toml::to_string(config).map_err(|err| {
+        sunrise_plugin_sdk::error::SdkError::ConfigError(format!(
+            "failed to render {CONFIG_PATH}: {err}"
+        ))
+    })?;
+    store.save_raw(CONFIG_PATH, &raw)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -128,8 +162,21 @@ struct SleepState {
     revision: u64,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct StoredState {
+    #[serde(default)]
+    version: u32,
+    #[serde(default)]
+    total_skips: u64,
+    #[serde(default)]
+    total_broadcasts: u64,
+}
+
 pub struct SleepService {
     state: Mutex<SleepState>,
+    data_dir: Mutex<Option<PathBuf>>,
+    write_lock: Arc<Mutex<()>>,
+    last_written_revision: Arc<Mutex<u64>>,
 }
 
 fn format_broadcast(template: &str, evaluation: &SleepEvaluation) -> String {
@@ -158,11 +205,141 @@ impl SleepService {
                 total_broadcasts: 0,
                 revision: 0,
             }),
+            data_dir: Mutex::new(None),
+            write_lock: Arc::new(Mutex::new(())),
+            last_written_revision: Arc::new(Mutex::new(0)),
         }
     }
 
     fn lock(&self) -> MutexGuard<'_, SleepState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn set_data_dir(&self, dir: PathBuf) {
+        *self.data_dir.lock().unwrap_or_else(PoisonError::into_inner) = Some(dir);
+    }
+
+    fn state_snapshot(&self) -> Option<(PathBuf, u64, StoredState)> {
+        let dir = self
+            .data_dir
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()?;
+        let state = self.lock();
+        let stored = StoredState {
+            version: STATE_VERSION,
+            total_skips: state.total_skips,
+            total_broadcasts: state.total_broadcasts,
+        };
+        Some((dir, state.revision, stored))
+    }
+
+    pub fn load_state(&self) -> Result<bool, String> {
+        let Some(dir) = self
+            .data_dir
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+        else {
+            return Ok(false);
+        };
+        let path = confined_read_path(&dir, Path::new(STATE_FILE)).map_err(|e| e.to_string())?;
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(err) => return Err(err.to_string()),
+        };
+        let stored: StoredState =
+            serde_json::from_slice(&bytes).map_err(|err| format!("invalid state: {err}"))?;
+        let mut state = self.lock();
+        state.total_skips = stored.total_skips;
+        state.total_broadcasts = stored.total_broadcasts;
+        state.revision = state.revision.saturating_add(1);
+        Ok(true)
+    }
+
+    pub fn persist_state(&self) -> Result<(), String> {
+        let Some((dir, revision, stored)) = self.state_snapshot() else {
+            return Ok(());
+        };
+        let _guard = self
+            .write_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let bytes = serde_json::to_vec(&stored).map_err(|err| err.to_string())?;
+        let path = confined_write_path(&dir, Path::new(STATE_FILE)).map_err(|e| e.to_string())?;
+        atomic_write(&path, &bytes).map_err(|e| e.to_string())?;
+        *self
+            .last_written_revision
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = revision;
+        Ok(())
+    }
+
+    pub fn persist_state_async(&self) {
+        let Some((dir, revision, stored)) = self.state_snapshot() else {
+            return;
+        };
+        let write_lock = Arc::clone(&self.write_lock);
+        let last_written = Arc::clone(&self.last_written_revision);
+        std::thread::spawn(move || {
+            let _guard = write_lock.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut last = last_written.lock().unwrap_or_else(PoisonError::into_inner);
+            if revision < *last {
+                return;
+            }
+            let Ok(bytes) = serde_json::to_vec(&stored) else {
+                return;
+            };
+            let Ok(path) = confined_write_path(&dir, Path::new(STATE_FILE)) else {
+                return;
+            };
+            if atomic_write(&path, &bytes).is_ok() {
+                *last = revision;
+            }
+        });
+    }
+
+    pub fn reload_config(&self, store: &dyn ConfigStore) -> SdkResult<SleepConfig> {
+        let config = load_config(store)?;
+        self.configure(config.clone())
+            .map_err(|err| sunrise_plugin_sdk::error::SdkError::ConfigError(err.to_string()))?;
+        Ok(config)
+    }
+
+    pub fn persist_config(&self, store: &dyn ConfigStore) -> SdkResult<()> {
+        save_config(store, &self.config())
+    }
+
+    pub fn wake_player(&self, player: PlayerId) -> Option<String> {
+        let mut state = self.lock();
+        for (world, players) in &mut state.worlds {
+            if let Some(entry) = players.get_mut(&player) {
+                if entry.sleeping {
+                    entry.sleeping = false;
+                    let world = world.clone();
+                    state.revision = state.revision.saturating_add(1);
+                    return Some(world);
+                }
+                return None;
+            }
+        }
+        None
+    }
+
+    pub fn remove_player_everywhere(&self, player: PlayerId) -> bool {
+        let mut state = self.lock();
+        let mut removed = false;
+        for players in state.worlds.values_mut() {
+            if players.remove(&player).is_some() {
+                removed = true;
+            }
+        }
+        state.worlds.retain(|_, players| !players.is_empty());
+        if removed {
+            state.revision = state.revision.saturating_add(1);
+        }
+        removed
     }
 
     pub fn configure(&self, config: SleepConfig) -> Result<(), SleepError> {
@@ -270,6 +447,8 @@ impl SleepService {
             }
         }
         state.revision = state.revision.saturating_add(1);
+        drop(state);
+        self.persist_state_async();
         Some(SkipEvent {
             world: world.to_owned(),
             evaluation,
@@ -402,9 +581,35 @@ impl Default for SunriseSleepPlugin {
     }
 }
 
+fn player_admin(server: &mut dyn ServerContext, player: PlayerId) -> bool {
+    let mut allowed = false;
+    server.with_player(player, &mut |target| {
+        allowed = target.is_op() || target.has_permission(ADMIN_PERMISSION);
+    });
+    allowed
+}
+
+fn player_world(server: &mut dyn ServerContext, player: PlayerId) -> Option<String> {
+    let mut world = None;
+    server.with_player(player, &mut |target| {
+        world = Some(target.location().world.as_str().to_owned());
+    });
+    world
+}
+
+fn skip_world_time(server: &mut dyn ServerContext, world_id: &WorldId) {
+    server.with_world(world_id, &mut |world| {
+        let current = world.time().rem_euclid(24_000);
+        if current >= 12_000 {
+            world.set_time(1_000);
+        }
+    });
+}
+
 fn handle_sleep_command(
     service: &SleepService,
     ctx: &CommandContext<'_>,
+    server: &mut dyn ServerContext,
     sink: &mut dyn sunrise_plugin_sdk::actor::MessageSink,
 ) -> CommandResult {
     let Some(player) = ctx.actor.player_id() else {
@@ -416,7 +621,9 @@ fn handle_sleep_command(
     let world = ctx
         .args
         .get(1)
-        .map_or_else(|| "world".to_owned(), String::to_owned);
+        .cloned()
+        .or_else(|| player_world(server, player))
+        .unwrap_or_else(|| "world".to_owned());
     match subcommand {
         None | Some("sleep") => {
             if let Err(err) = service.update_player(&world, player, true, false) {
@@ -425,7 +632,10 @@ fn handle_sleep_command(
                 return CommandResult::Error(message);
             }
             if let Some(event) = service.try_skip(&world) {
-                sink.send_message(&event.message);
+                if let Ok(world_id) = WorldId::new(world.clone()) {
+                    skip_world_time(server, &world_id);
+                }
+                server.broadcast(&Component::text(event.message.clone()));
                 let message = format!(
                     "{SLEEP_PREFIX} Night skipped in {} ({}/{} sleeping).",
                     event.evaluation.world,
@@ -476,6 +686,57 @@ fn handle_sleep_command(
             sink.send_message(&message);
             CommandResult::Ok(Some(message))
         }
+        Some("percent") => {
+            if !player_admin(server, player) {
+                let message =
+                    format!("{SLEEP_PREFIX} You do not have permission to change sleep percent.");
+                sink.send_message(&message);
+                return CommandResult::Error(message);
+            }
+            let Some(value) = ctx.args.get(1).and_then(|raw| raw.parse::<u8>().ok()) else {
+                return CommandResult::Usage("/sleep percent <1-100>".to_owned());
+            };
+            let mut config = service.config();
+            config.percentage = value;
+            if let Err(err) = service.configure(config) {
+                let message = format!("{SLEEP_PREFIX} {err}");
+                sink.send_message(&message);
+                return CommandResult::Error(message);
+            }
+            let store = ScopedConfigStore::new(server.config(), PLUGIN_NAME);
+            if let Err(err) = service.persist_config(&store) {
+                let message = format!("{SLEEP_PREFIX} Failed to save config: {err}");
+                sink.send_message(&message);
+                return CommandResult::Error(message);
+            }
+            let message = format!("{SLEEP_PREFIX} Sleep percentage set to {value}%.");
+            sink.send_message(&message);
+            CommandResult::Ok(Some(message))
+        }
+        Some("reload") => {
+            if !player_admin(server, player) {
+                let message =
+                    format!("{SLEEP_PREFIX} You do not have permission to reload config.");
+                sink.send_message(&message);
+                return CommandResult::Error(message);
+            }
+            let store = ScopedConfigStore::new(server.config(), PLUGIN_NAME);
+            match service.reload_config(&store) {
+                Ok(config) => {
+                    let message = format!(
+                        "{SLEEP_PREFIX} Config reloaded: percentage={}% afk_excluded={}",
+                        config.percentage, config.afk_excluded
+                    );
+                    sink.send_message(&message);
+                    CommandResult::Ok(Some(message))
+                }
+                Err(err) => {
+                    let message = format!("{SLEEP_PREFIX} Reload failed: {err}");
+                    sink.send_message(&message);
+                    CommandResult::Error(message)
+                }
+            }
+        }
         Some(other) => {
             let message = format!("{SLEEP_PREFIX} Unknown subcommand '{other}'.");
             sink.send_message(&message);
@@ -484,31 +745,121 @@ fn handle_sleep_command(
     }
 }
 
+fn register_events(ctx: &mut PluginContext<'_>, service: Arc<SleepService>) {
+    let interact_service = Arc::clone(&service);
+    ctx.subscribe::<PlayerInteractEvent>(EventPriority::Normal, move |event, server| {
+        if event.action != InteractAction::RightClickBlock {
+            return;
+        }
+        let Some(pos) = event.clicked_block else {
+            return;
+        };
+        let world_id = event.world.clone();
+        let mut is_bed = false;
+        server.with_world(&world_id, &mut |world| {
+            is_bed = world.get_block(pos).material.key().key().ends_with("_bed");
+        });
+        if !is_bed {
+            return;
+        }
+        let world_name = world_id.as_str().to_owned();
+        let _ = interact_service.update_player(&world_name, event.player, true, false);
+        if let Some(skip) = interact_service.try_skip(&world_name) {
+            skip_world_time(server, &world_id);
+            server.broadcast(&Component::text(skip.message));
+        }
+    });
+    let move_service = Arc::clone(&service);
+    ctx.subscribe::<PlayerMoveEvent>(EventPriority::Normal, move |event, _server| {
+        if event.from.block_pos() != event.to.block_pos() {
+            move_service.wake_player(event.player);
+        }
+    });
+    let quit_service = Arc::clone(&service);
+    ctx.subscribe::<PlayerQuitEvent>(EventPriority::Normal, move |event, _server| {
+        quit_service.remove_player_everywhere(event.player);
+    });
+    let join_service = Arc::clone(&service);
+    ctx.subscribe::<PlayerJoinEvent>(EventPriority::Normal, move |event, server| {
+        let mut world = None;
+        server.with_player(event.player, &mut |target| {
+            world = Some(target.location().world.as_str().to_owned());
+        });
+        if let Some(world) = world {
+            let _ = join_service.update_player(&world, event.player, false, false);
+        }
+    });
+}
+
 impl Plugin for SunriseSleepPlugin {
     fn meta(&self) -> &PluginMeta {
         &self.meta
     }
 
     fn on_enable(&mut self, ctx: &mut PluginContext<'_>) -> SdkResult<()> {
-        let service = Arc::clone(&self.service);
+        let config_result = {
+            let store = ctx.config();
+            if !store.exists(CONFIG_PATH) {
+                let config = SleepConfig::default();
+                save_config(&store, &config)?;
+                Ok(config)
+            } else {
+                load_config(&store)
+            }
+        };
+        let config = match config_result {
+            Ok(config) => config,
+            Err(err) => {
+                ctx.logger().warn(
+                    PLUGIN_NAME,
+                    &format!("failed to load config, using defaults: {err}"),
+                );
+                SleepConfig::default()
+            }
+        };
+        if let Err(err) = self.service.configure(config) {
+            ctx.logger()
+                .warn(PLUGIN_NAME, &format!("invalid sleep config: {err}"));
+        }
+        self.service.set_data_dir(ctx.data_dir());
+        if let Err(err) = self.service.load_state() {
+            ctx.logger()
+                .warn(PLUGIN_NAME, &format!("failed to load state: {err}"));
+        }
+        let command_service = Arc::clone(&self.service);
         ctx.register_command(
             CommandSpec::new("sleep")
                 .description("Sleep to skip the night and check sleep status")
-                .usage("/sleep <sleep|wake|afk|status> [world]")
+                .usage("/sleep <sleep|wake|afk|status|percent|reload> [value]")
                 .subcommand(CommandSpec::new("sleep").arg(ArgSpec::optional("world")))
                 .subcommand(CommandSpec::new("wake").arg(ArgSpec::optional("world")))
                 .subcommand(CommandSpec::new("afk").arg(ArgSpec::optional("world")))
-                .subcommand(CommandSpec::new("status").arg(ArgSpec::optional("world"))),
-            Box::new(move |command_ctx, _server, sink| {
-                handle_sleep_command(&service, command_ctx, sink)
+                .subcommand(CommandSpec::new("status").arg(ArgSpec::optional("world")))
+                .subcommand(CommandSpec::new("percent").arg(ArgSpec::required("percentage")))
+                .subcommand(CommandSpec::new("reload")),
+            Box::new(move |command_ctx, server, sink| {
+                handle_sleep_command(&command_service, command_ctx, server, sink)
             }),
         )?;
+        register_events(ctx, Arc::clone(&self.service));
         ctx.register_service(Arc::clone(&self.service))?;
         ctx.logger().info(PLUGIN_NAME, "enabled");
         Ok(())
     }
 
     fn on_disable(&mut self, ctx: &mut PluginContext<'_>) -> SdkResult<()> {
+        let persist_result = {
+            let store = ctx.config();
+            self.service.persist_config(&store)
+        };
+        if let Err(err) = persist_result {
+            ctx.logger()
+                .warn(PLUGIN_NAME, &format!("failed to persist config: {err}"));
+        }
+        if let Err(err) = self.service.persist_state() {
+            ctx.logger()
+                .warn(PLUGIN_NAME, &format!("failed to persist state: {err}"));
+        }
         ctx.logger().info(PLUGIN_NAME, "disabled");
         Ok(())
     }
@@ -645,7 +996,81 @@ mod tests {
     }
 
     #[test]
+    fn config_toml_round_trip_and_crash_restart() {
+        use sunrise_plugin_sdk::config::MemoryConfigStore;
+        let store = MemoryConfigStore::new();
+        let config = SleepConfig {
+            percentage: 75,
+            allowed_worlds: vec!["world".to_owned()],
+            afk_excluded: false,
+            broadcast_message: "skip {world}".to_owned(),
+        };
+        ok(save_config(&store, &config));
+        assert_eq!(ok(load_config(&store)), config);
+
+        let dir =
+            std::env::temp_dir().join(format!("sunrise-sleep-restart-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        ok(std::fs::create_dir_all(&dir));
+        let service = SleepService::with_config(config.clone());
+        service.set_data_dir(dir.clone());
+        ok(service.update_player("world", player(1), true, false));
+        assert!(service.try_skip("world").is_some());
+        ok(service.persist_state());
+
+        let restarted = SleepService::new();
+        restarted.set_data_dir(dir.clone());
+        assert!(ok(restarted.load_state()));
+        assert_eq!(restarted.panel_snapshot().total_skips, 1);
+        assert_eq!(restarted.panel_snapshot().total_broadcasts, 1);
+        ok(restarted.reload_config(&store));
+        assert_eq!(restarted.config().percentage, 75);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wake_quit_and_bed_hooks() {
+        use sunrise_plugin_sdk::event::dispatch_event_observe;
+        use sunrise_plugin_sdk::events::player::{PlayerMoveEvent, PlayerQuitEvent};
+        use sunrise_plugin_sdk::identity::WorldId;
+        use sunrise_plugin_sdk::spatial::Location;
+        let dir = std::env::temp_dir().join(format!("sunrise-sleep-hook-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        ok(std::fs::create_dir_all(&dir));
+        let mut host = LiveServerHost::new();
+        host.server_mut().set_data_dir(dir.clone());
+        let mut manager = PluginManager::new();
+        let plugin = SunriseSleepPlugin::new();
+        let service = plugin.service();
+        assert!(manager.register(Box::new(plugin)).is_ok());
+        assert!(manager.enable_plugin(PLUGIN_NAME, &mut host).is_ok());
+        let world = ok(WorldId::new("world"));
+        ok(service.update_player("world", player(1), true, false));
+        ok(service.update_player("world", player(2), false, false));
+        let mut quit = PlayerQuitEvent {
+            player: player(2),
+            quit_message: None,
+        };
+        ok(dispatch_event_observe(&mut host, &mut quit));
+        assert_eq!(service.evaluate("world").total_players, 1);
+        let mut mv = PlayerMoveEvent {
+            player: player(1),
+            from: Location::at(world.clone(), 0.0, 64.0, 0.0),
+            to: Location::at(world, 1.0, 64.0, 0.0),
+            cancelled: false,
+        };
+        ok(dispatch_event_observe(&mut host, &mut mv));
+        assert_eq!(service.evaluate("world").sleeping_players, 0);
+        assert!(manager.disable_plugin(PLUGIN_NAME, &mut host).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn snapshot_and_lifecycle() {
+        let dir =
+            std::env::temp_dir().join(format!("sunrise-sleep-lifecycle-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
         let service = SleepService::new();
         service.start_night("world");
         ok(service.update_player("world", player(1), true, false));
@@ -660,6 +1085,7 @@ mod tests {
         let _ = format!("{:?}", service.panel_descriptor());
 
         let mut host = LiveServerHost::new();
+        host.server_mut().set_data_dir(dir.clone());
         let mut manager = PluginManager::new();
         assert!(
             manager
@@ -669,5 +1095,6 @@ mod tests {
         assert!(manager.enable_plugin(PLUGIN_NAME, &mut host).is_ok());
         assert_eq!(manager.state(PLUGIN_NAME), Some(&PluginState::Enabled));
         assert!(manager.disable_plugin(PLUGIN_NAME, &mut host).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

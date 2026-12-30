@@ -3,18 +3,32 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sunrise_plugin_sdk::admin_panel::{PanelDescriptor, PanelWidget};
 use sunrise_plugin_sdk::command::{ArgSpec, CommandContext, CommandSpec};
 use sunrise_plugin_sdk::component::Component;
 use sunrise_plugin_sdk::error::SdkResult;
-use sunrise_plugin_sdk::identity::PlayerId;
+use sunrise_plugin_sdk::event::EventPriority;
+use sunrise_plugin_sdk::events::block::{BlockBreakEvent, BlockPlaceEvent};
+use sunrise_plugin_sdk::events::player::PlayerDeathEvent;
+use sunrise_plugin_sdk::identity::{PlayerId, WorldId};
+use sunrise_plugin_sdk::inventory::Inventory;
+use sunrise_plugin_sdk::item::{ItemStack, MaterialId};
 use sunrise_plugin_sdk::plugin::{ApiVersion, CommandResult, PluginMeta};
-use sunrise_plugin_sdk::prelude::{Plugin, PluginContext};
+use sunrise_plugin_sdk::prelude::{Plugin, PluginContext, ServerContext};
+use sunrise_plugin_sdk::spatial::BlockPos;
+use sunrise_plugin_sdk::world::BlockState;
+
+mod storage;
+use crate::storage::{atomic_write, confined_read_path, confined_write_path};
 
 pub const PLUGIN_NAME: &str = "sunrise-graves";
+pub const ADMIN_PERMISSION: &str = "sunrise.graves.admin";
+pub const STATE_FILE: &str = "graves-state.json";
+const STATE_VERSION: u32 = 1;
 pub const GRAVES_PREFIX: &str = "[Graves]";
 pub const DEFAULT_TTL_MS: u64 = 30 * 60 * 1_000;
 pub const MAX_TTL_MS: u64 = 7 * 24 * 60 * 60 * 1_000;
@@ -22,13 +36,13 @@ pub const MAX_ITEMS: usize = 64;
 pub const MAX_ITEM_NAME_LEN: usize = 64;
 pub const MAX_QUANTITY: u32 = 100_000;
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct GraveItem {
     pub id: String,
     pub quantity: u32,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GraveLocation {
     pub world: String,
     pub x: i32,
@@ -144,6 +158,36 @@ struct GraveState {
     revision: u64,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct StoredGrave {
+    id: u64,
+    owner: PlayerId,
+    location: GraveLocation,
+    items: Vec<GraveItem>,
+    expires_at_ms: u64,
+    unlock_key: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct StoredState {
+    #[serde(default)]
+    version: u32,
+    #[serde(default)]
+    graves: Vec<StoredGrave>,
+    #[serde(default)]
+    next_id: u64,
+    #[serde(default)]
+    ttl_ms: u64,
+    #[serde(default)]
+    seed: u64,
+    #[serde(default)]
+    total_created: u64,
+    #[serde(default)]
+    total_recovered: u64,
+    #[serde(default)]
+    total_expired: u64,
+}
+
 fn splitmix64(state: &mut u64) -> u64 {
     *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
     let mut z = *state;
@@ -189,6 +233,9 @@ fn normalize_items(items: Vec<GraveItem>) -> Result<Vec<GraveItem>, GraveError> 
 
 pub struct GraveService {
     state: Mutex<GraveState>,
+    data_dir: Mutex<Option<PathBuf>>,
+    write_lock: Arc<Mutex<()>>,
+    last_written_revision: Arc<Mutex<u64>>,
 }
 
 impl GraveService {
@@ -210,11 +257,147 @@ impl GraveService {
                 total_expired: 0,
                 revision: 0,
             }),
+            data_dir: Mutex::new(None),
+            write_lock: Arc::new(Mutex::new(())),
+            last_written_revision: Arc::new(Mutex::new(0)),
         }
     }
 
     fn lock(&self) -> MutexGuard<'_, GraveState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn set_data_dir(&self, dir: PathBuf) {
+        *self.data_dir.lock().unwrap_or_else(PoisonError::into_inner) = Some(dir);
+    }
+
+    fn state_snapshot(&self) -> Option<(PathBuf, u64, StoredState)> {
+        let dir = self
+            .data_dir
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()?;
+        let state = self.lock();
+        let stored = StoredState {
+            version: STATE_VERSION,
+            graves: state
+                .graves
+                .iter()
+                .map(|(id, grave)| StoredGrave {
+                    id: *id,
+                    owner: grave.owner,
+                    location: grave.location.clone(),
+                    items: grave.items.clone(),
+                    expires_at_ms: grave.expires_at_ms,
+                    unlock_key: grave.unlock_key.clone(),
+                })
+                .collect(),
+            next_id: state.next_id,
+            ttl_ms: state.ttl_ms,
+            seed: state.seed,
+            total_created: state.total_created,
+            total_recovered: state.total_recovered,
+            total_expired: state.total_expired,
+        };
+        Some((dir, state.revision, stored))
+    }
+
+    pub fn load_state(&self) -> Result<bool, String> {
+        let Some(dir) = self
+            .data_dir
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+        else {
+            return Ok(false);
+        };
+        let path = confined_read_path(&dir, Path::new(STATE_FILE)).map_err(|e| e.to_string())?;
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(err) => return Err(err.to_string()),
+        };
+        let stored: StoredState =
+            serde_json::from_slice(&bytes).map_err(|err| format!("invalid state: {err}"))?;
+        let mut state = self.lock();
+        state.graves = stored
+            .graves
+            .into_iter()
+            .map(|grave| {
+                (
+                    grave.id,
+                    Grave {
+                        owner: grave.owner,
+                        location: grave.location,
+                        items: grave.items,
+                        expires_at_ms: grave.expires_at_ms,
+                        unlock_key: grave.unlock_key,
+                    },
+                )
+            })
+            .collect();
+        state.next_id = stored.next_id.max(
+            state
+                .graves
+                .keys()
+                .copied()
+                .max()
+                .unwrap_or(0)
+                .saturating_add(1),
+        );
+        if stored.ttl_ms > 0 {
+            state.ttl_ms = stored.ttl_ms.clamp(1, MAX_TTL_MS);
+        }
+        if stored.seed != 0 {
+            state.seed = stored.seed;
+        }
+        state.total_created = stored.total_created;
+        state.total_recovered = stored.total_recovered;
+        state.total_expired = stored.total_expired;
+        state.revision = state.revision.saturating_add(1);
+        Ok(true)
+    }
+
+    pub fn persist_state(&self) -> Result<(), String> {
+        let Some((dir, revision, stored)) = self.state_snapshot() else {
+            return Ok(());
+        };
+        let _guard = self
+            .write_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let bytes = serde_json::to_vec(&stored).map_err(|err| err.to_string())?;
+        let path = confined_write_path(&dir, Path::new(STATE_FILE)).map_err(|e| e.to_string())?;
+        atomic_write(&path, &bytes).map_err(|e| e.to_string())?;
+        *self
+            .last_written_revision
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = revision;
+        Ok(())
+    }
+
+    pub fn persist_state_async(&self) {
+        let Some((dir, revision, stored)) = self.state_snapshot() else {
+            return;
+        };
+        let write_lock = Arc::clone(&self.write_lock);
+        let last_written = Arc::clone(&self.last_written_revision);
+        std::thread::spawn(move || {
+            let _guard = write_lock.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut last = last_written.lock().unwrap_or_else(PoisonError::into_inner);
+            if revision < *last {
+                return;
+            }
+            let Ok(bytes) = serde_json::to_vec(&stored) else {
+                return;
+            };
+            let Ok(path) = confined_write_path(&dir, Path::new(STATE_FILE)) else {
+                return;
+            };
+            if atomic_write(&path, &bytes).is_ok() {
+                *last = revision;
+            }
+        });
     }
 
     pub fn set_ttl_ms(&self, ttl_ms: u64) -> Result<(), GraveError> {
@@ -224,6 +407,8 @@ impl GraveService {
         let mut state = self.lock();
         state.ttl_ms = ttl_ms;
         state.revision = state.revision.saturating_add(1);
+        drop(state);
+        self.persist_state_async();
         Ok(())
     }
 
@@ -266,6 +451,8 @@ impl GraveService {
         state.graves.insert(id, grave);
         state.total_created = state.total_created.saturating_add(1);
         state.revision = state.revision.saturating_add(1);
+        drop(state);
+        self.persist_state_async();
         Ok(CreatedGrave { view, unlock_key })
     }
 
@@ -290,8 +477,37 @@ impl GraveService {
     }
 
     pub fn purge_expired(&self, now_ms: u64) -> usize {
+        self.purge_expired_details(now_ms).len()
+    }
+
+    pub fn purge_expired_details(&self, now_ms: u64) -> Vec<GraveView> {
         let mut state = self.lock();
-        Self::purge_expired_locked(&mut state, now_ms)
+        let expired: Vec<GraveView> = state
+            .graves
+            .iter()
+            .filter(|(_, grave)| grave.expires_at_ms <= now_ms)
+            .map(|(id, grave)| grave.view(*id))
+            .collect();
+        let removed = Self::purge_expired_locked(&mut state, now_ms);
+        if removed > 0 {
+            drop(state);
+            self.persist_state_async();
+        }
+        expired
+    }
+
+    #[must_use]
+    pub fn grave_at(&self, world: &str, x: i32, y: i32, z: i32) -> Option<(u64, PlayerId)> {
+        self.lock()
+            .graves
+            .iter()
+            .find(|(_, grave)| {
+                grave.location.world == world
+                    && grave.location.x == x
+                    && grave.location.y == y
+                    && grave.location.z == z
+            })
+            .map(|(id, grave)| (*id, grave.owner))
     }
 
     fn authorize<'a>(
@@ -357,12 +573,19 @@ impl GraveService {
         };
         state.total_recovered = state.total_recovered.saturating_add(1);
         state.revision = state.revision.saturating_add(1);
+        drop(state);
+        self.persist_state_async();
         Ok(RecoveredItems {
             grave_id: id,
             owner: grave.owner,
             recovered_by: actor,
             items: grave.items,
         })
+    }
+
+    #[must_use]
+    pub fn inspect_items(&self, id: u64) -> Option<Vec<GraveItem>> {
+        self.lock().graves.get(&id).map(|grave| grave.items.clone())
     }
 
     #[must_use]
@@ -494,9 +717,97 @@ fn now_ms() -> u64 {
         })
 }
 
+fn material_for(item: &str) -> Option<MaterialId> {
+    MaterialId::parse(item)
+        .or_else(|_| MaterialId::minecraft(item))
+        .ok()
+}
+
+fn can_fit_items(inv: &Inventory, items: &[GraveItem]) -> bool {
+    let mut probe = inv.clone();
+    for item in items {
+        let Some(material) = material_for(&item.id) else {
+            return false;
+        };
+        let mut remaining = item.quantity;
+        while remaining > 0 {
+            let chunk = remaining.min(64);
+            let Ok(stack) = ItemStack::new(material.clone(), u8::try_from(chunk).unwrap_or(64))
+            else {
+                return false;
+            };
+            if probe.add_item(stack, 64).is_some() {
+                return false;
+            }
+            remaining -= chunk;
+        }
+    }
+    true
+}
+
+fn deliver_items(server: &mut dyn ServerContext, player: PlayerId, items: &[GraveItem]) -> bool {
+    let mut delivered = false;
+    server.with_player(player, &mut |target| {
+        let mut all_fit = true;
+        for item in items {
+            let Some(material) = material_for(&item.id) else {
+                all_fit = false;
+                break;
+            };
+            let mut remaining = item.quantity;
+            while remaining > 0 {
+                let chunk = remaining.min(64);
+                let Ok(stack) = ItemStack::new(material.clone(), u8::try_from(chunk).unwrap_or(64))
+                else {
+                    all_fit = false;
+                    break;
+                };
+                let leftover = target.inventory_mut().add_item(stack, 64);
+                let moved =
+                    leftover.map_or(chunk, |left| chunk.saturating_sub(u32::from(left.amount)));
+                remaining = remaining.saturating_sub(moved);
+                if remaining > 0 {
+                    all_fit = false;
+                    break;
+                }
+            }
+            if !all_fit {
+                break;
+            }
+        }
+        delivered = all_fit;
+    });
+    delivered
+}
+
+fn marker_material() -> MaterialId {
+    MaterialId::vanilla("chest")
+}
+
+fn set_marker(server: &mut dyn ServerContext, world: &WorldId, x: i32, y: i32, z: i32) {
+    server.with_world(world, &mut |world_view| {
+        let pos = BlockPos::new(x, y, z);
+        if world_view.get_block(pos).material.key().key() == "air" {
+            let _ = world_view.set_block(pos, BlockState::new(marker_material()));
+        }
+    });
+}
+
+fn clear_marker(server: &mut dyn ServerContext, world: &str, x: i32, y: i32, z: i32) {
+    if let Ok(world_id) = WorldId::new(world.to_owned()) {
+        server.with_world(&world_id, &mut |world_view| {
+            let pos = BlockPos::new(x, y, z);
+            if world_view.get_block(pos).material.key().key() == "chest" {
+                let _ = world_view.set_block(pos, BlockState::air());
+            }
+        });
+    }
+}
+
 fn handle_grave_command(
     service: &GraveService,
     ctx: &CommandContext<'_>,
+    server: &mut dyn ServerContext,
     sink: &mut dyn sunrise_plugin_sdk::actor::MessageSink,
 ) -> CommandResult {
     let Some(player) = ctx.actor.player_id() else {
@@ -505,6 +816,21 @@ fn handle_grave_command(
         return CommandResult::Error(message);
     };
     let now = now_ms();
+    let reply = |sink: &mut dyn sunrise_plugin_sdk::actor::MessageSink,
+                 result: Result<String, GraveError>|
+     -> CommandResult {
+        match result {
+            Ok(message) => {
+                sink.send_message(&message);
+                CommandResult::Ok(Some(message))
+            }
+            Err(err) => {
+                let message = format!("{GRAVES_PREFIX} {err}");
+                sink.send_message(&message);
+                CommandResult::Error(message)
+            }
+        }
+    };
     match ctx.args.first().map(String::as_str) {
         None | Some("list") => {
             let graves = service.active_graves(Some(player), now);
@@ -530,9 +856,10 @@ fn handle_grave_command(
                 return CommandResult::Usage("/grave info <id> [key]".to_owned());
             };
             let key = ctx.args.get(2).map(String::as_str);
-            match service.inspect(player, id, key, now) {
-                Ok(view) => {
-                    let message = format!(
+            reply(
+                sink,
+                service.inspect(player, id, key, now).map(|view| {
+                    format!(
                         "{GRAVES_PREFIX} Grave #{} at {} ({},{},{}) with {} items, expires at {}.",
                         view.id,
                         view.world,
@@ -541,37 +868,51 @@ fn handle_grave_command(
                         view.z,
                         view.total_items,
                         view.expires_at_ms
-                    );
-                    sink.send_message(&message);
-                    CommandResult::Ok(Some(message))
-                }
-                Err(err) => {
-                    let message = format!("{GRAVES_PREFIX} {err}");
-                    sink.send_message(&message);
-                    CommandResult::Error(message)
-                }
-            }
+                    )
+                }),
+            )
         }
         Some("recover") => {
             let Some(id) = ctx.args.get(1).and_then(|raw| raw.parse::<u64>().ok()) else {
                 return CommandResult::Usage("/grave recover <id> [key]".to_owned());
             };
             let key = ctx.args.get(2).map(String::as_str);
+            let view = match service.inspect(player, id, key, now) {
+                Ok(view) => view,
+                Err(err) => return reply(sink, Err(err)),
+            };
+            let Some(full_items) = service.inspect_items(id) else {
+                return reply(sink, Err(GraveError::UnknownGrave));
+            };
+            let mut has_room = false;
+            let online = server.with_player(player, &mut |target| {
+                has_room = can_fit_items(target.inventory(), &full_items);
+            });
+            if !online || !has_room {
+                return reply(sink, Err(GraveError::InvalidItems));
+            }
             match service.recover(player, id, key, now) {
                 Ok(recovered) => {
-                    let message = format!(
-                        "{GRAVES_PREFIX} Recovered {} stacks from grave #{}.",
-                        recovered.items.len(),
-                        recovered.grave_id
-                    );
-                    sink.send_message(&message);
-                    CommandResult::Ok(Some(message))
+                    if !deliver_items(server, player, &recovered.items) {
+                        let _ = service.create_grave(
+                            recovered.owner,
+                            GraveLocation::new(&view.world, view.x, view.y, view.z),
+                            recovered.items,
+                            now,
+                        );
+                        return reply(sink, Err(GraveError::InvalidItems));
+                    }
+                    clear_marker(server, &view.world, view.x, view.y, view.z);
+                    reply(
+                        sink,
+                        Ok(format!(
+                            "{GRAVES_PREFIX} Recovered {} stacks from grave #{}.",
+                            recovered.items.len(),
+                            recovered.grave_id
+                        )),
+                    )
                 }
-                Err(err) => {
-                    let message = format!("{GRAVES_PREFIX} {err}");
-                    sink.send_message(&message);
-                    CommandResult::Error(message)
-                }
+                Err(err) => reply(sink, Err(err)),
             }
         }
         Some(other) => {
@@ -582,13 +923,193 @@ fn handle_grave_command(
     }
 }
 
+fn handle_grave_admin_command(
+    service: &GraveService,
+    ctx: &CommandContext<'_>,
+    server: &mut dyn ServerContext,
+    sink: &mut dyn sunrise_plugin_sdk::actor::MessageSink,
+) -> CommandResult {
+    match ctx.args.first().map(String::as_str) {
+        Some("purge") => {
+            let expired = service.purge_expired_details(now_ms());
+            for grave in &expired {
+                clear_marker(server, &grave.world, grave.x, grave.y, grave.z);
+            }
+            let message = format!("{GRAVES_PREFIX} Purged {} expired graves.", expired.len());
+            sink.send_message(&message);
+            CommandResult::Ok(Some(message))
+        }
+        Some("reload") => match service.load_state() {
+            Ok(loaded) => {
+                let message = format!("{GRAVES_PREFIX} State reloaded (loaded={loaded}).");
+                sink.send_message(&message);
+                CommandResult::Ok(Some(message))
+            }
+            Err(err) => {
+                let message = format!("{GRAVES_PREFIX} Reload failed: {err}");
+                sink.send_message(&message);
+                CommandResult::Error(message)
+            }
+        },
+        Some("status") | None => {
+            let snapshot = service.panel_snapshot();
+            let message = format!(
+                "{GRAVES_PREFIX} active={} created={} recovered={} expired={} ttl={}ms",
+                snapshot.active_graves,
+                snapshot.total_created,
+                snapshot.total_recovered,
+                snapshot.total_expired,
+                snapshot.ttl_ms
+            );
+            sink.send_message(&message);
+            CommandResult::Ok(Some(message))
+        }
+        Some(other) => {
+            let message = format!("{GRAVES_PREFIX} Unknown subcommand '{other}'.");
+            sink.send_message(&message);
+            CommandResult::Usage(message)
+        }
+    }
+}
+
+fn register_events(ctx: &mut PluginContext<'_>, service: Arc<GraveService>) {
+    let death_service = Arc::clone(&service);
+    ctx.subscribe::<PlayerDeathEvent>(EventPriority::Normal, move |event, server| {
+        if event.cancelled {
+            return;
+        }
+        let mut location: Option<sunrise_plugin_sdk::spatial::Location> = None;
+        let mut inventory_items: Vec<GraveItem> = Vec::new();
+        server.with_player(event.player, &mut |target| {
+            location = Some(target.location());
+            let contents = target.inventory().get_contents();
+            for stack in contents.into_iter().flatten() {
+                if stack.is_empty() {
+                    continue;
+                }
+                let id = stack.material.key().key().to_owned();
+                if let Some(existing) = inventory_items.iter_mut().find(|item| item.id == id) {
+                    existing.quantity = existing.quantity.saturating_add(u32::from(stack.amount));
+                } else {
+                    inventory_items.push(GraveItem {
+                        id,
+                        quantity: u32::from(stack.amount),
+                    });
+                }
+            }
+            let size = target.inventory().size();
+            let _ = target.inventory_mut().set_contents(vec![None; size]);
+        });
+        let mut items: Vec<GraveItem> = Vec::new();
+        if !event.drops.is_empty() {
+            for stack in &event.drops {
+                if stack.is_empty() {
+                    continue;
+                }
+                let id = stack.material.key().key().to_owned();
+                if let Some(existing) = items.iter_mut().find(|item| item.id == id) {
+                    existing.quantity = existing.quantity.saturating_add(u32::from(stack.amount));
+                } else {
+                    items.push(GraveItem {
+                        id,
+                        quantity: u32::from(stack.amount),
+                    });
+                }
+            }
+        } else {
+            items = inventory_items;
+        }
+        if items.is_empty() {
+            return;
+        }
+        let Some(location) = location else {
+            return;
+        };
+        let grave_location = GraveLocation::new(
+            location.world.as_str(),
+            location.block_pos().x,
+            location.block_pos().y,
+            location.block_pos().z,
+        );
+        match death_service.create_grave(event.player, grave_location, items, now_ms()) {
+            Ok(created) => {
+                event.drops.clear();
+                event.keep_inventory = true;
+                set_marker(
+                    server,
+                    &location.world,
+                    created.view.x,
+                    created.view.y,
+                    created.view.z,
+                );
+            }
+            Err(err) => {
+                server
+                    .logger()
+                    .warn(PLUGIN_NAME, &format!("failed to create death grave: {err}"));
+            }
+        }
+    });
+    let break_service = Arc::clone(&service);
+    ctx.subscribe::<BlockBreakEvent>(EventPriority::Normal, move |event, server| {
+        if event.cancelled {
+            return;
+        }
+        let world = event.world.as_str().to_owned();
+        let Some((id, owner)) =
+            break_service.grave_at(&world, event.pos.x, event.pos.y, event.pos.z)
+        else {
+            return;
+        };
+        event.cancelled = true;
+        if event.player != owner {
+            return;
+        }
+        let now = now_ms();
+        let Some(items) = break_service.inspect_items(id) else {
+            return;
+        };
+        let mut has_room = false;
+        let online = server.with_player(event.player, &mut |target| {
+            has_room = can_fit_items(target.inventory(), &items);
+        });
+        if !online || !has_room {
+            return;
+        }
+        if let Ok(recovered) = break_service.recover(event.player, id, None, now)
+            && deliver_items(server, event.player, &recovered.items)
+        {
+            clear_marker(server, &world, event.pos.x, event.pos.y, event.pos.z);
+        }
+    });
+    let place_service = Arc::clone(&service);
+    ctx.subscribe::<BlockPlaceEvent>(EventPriority::Normal, move |event, _server| {
+        if event.cancelled {
+            return;
+        }
+        let world = event.world.as_str();
+        if place_service
+            .grave_at(world, event.pos.x, event.pos.y, event.pos.z)
+            .is_some()
+        {
+            event.cancelled = true;
+        }
+    });
+}
+
 impl Plugin for SunriseGravesPlugin {
     fn meta(&self) -> &PluginMeta {
         &self.meta
     }
 
     fn on_enable(&mut self, ctx: &mut PluginContext<'_>) -> SdkResult<()> {
-        let service = Arc::clone(&self.service);
+        self.service.set_data_dir(ctx.data_dir());
+        if let Err(err) = self.service.load_state() {
+            ctx.logger()
+                .warn(PLUGIN_NAME, &format!("failed to load state: {err}"));
+        }
+        let _ = self.service.purge_expired(now_ms());
+        let command_service = Arc::clone(&self.service);
         ctx.register_command(
             CommandSpec::new("grave")
                 .description("Inspect and recover your death graves")
@@ -604,16 +1125,34 @@ impl Plugin for SunriseGravesPlugin {
                         .arg(ArgSpec::required("id"))
                         .arg(ArgSpec::optional("key")),
                 ),
-            Box::new(move |command_ctx, _server, sink| {
-                handle_grave_command(&service, command_ctx, sink)
+            Box::new(move |command_ctx, server, sink| {
+                handle_grave_command(&command_service, command_ctx, server, sink)
             }),
         )?;
+        let admin_service = Arc::clone(&self.service);
+        ctx.register_command(
+            CommandSpec::new("graveadmin")
+                .permission(ADMIN_PERMISSION)
+                .description("Purge expired graves and inspect status")
+                .usage("/graveadmin <purge|reload|status>")
+                .subcommand(CommandSpec::new("purge"))
+                .subcommand(CommandSpec::new("reload"))
+                .subcommand(CommandSpec::new("status")),
+            Box::new(move |command_ctx, server, sink| {
+                handle_grave_admin_command(&admin_service, command_ctx, server, sink)
+            }),
+        )?;
+        register_events(ctx, Arc::clone(&self.service));
         ctx.register_service(Arc::clone(&self.service))?;
         ctx.logger().info(PLUGIN_NAME, "enabled");
         Ok(())
     }
 
     fn on_disable(&mut self, ctx: &mut PluginContext<'_>) -> SdkResult<()> {
+        if let Err(err) = self.service.persist_state() {
+            ctx.logger()
+                .warn(PLUGIN_NAME, &format!("failed to persist state: {err}"));
+        }
         ctx.logger().info(PLUGIN_NAME, "disabled");
         Ok(())
     }
@@ -625,6 +1164,7 @@ mod tests {
 
     use sunrise_plugin_sdk::live_host::LiveServerHost;
     use sunrise_plugin_sdk::manager::{PluginManager, PluginState};
+    use sunrise_plugin_sdk::server::Server as _;
 
     fn ok<T, E: fmt::Display>(result: Result<T, E>) -> T {
         match result {
@@ -746,6 +1286,86 @@ mod tests {
     }
 
     #[test]
+    fn crash_restart_restores_graves_and_keys() {
+        let dir =
+            std::env::temp_dir().join(format!("sunrise-graves-restart-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        ok(std::fs::create_dir_all(&dir));
+        let service = GraveService::with_seed(5_000, 77);
+        service.set_data_dir(dir.clone());
+        let owner = PlayerId::new(4);
+        let created = ok(service.create_grave(
+            owner,
+            loc("world", 1, 64, 2),
+            vec![item("diamond", 3)],
+            1_000,
+        ));
+        ok(service.persist_state());
+
+        let restarted = GraveService::with_seed(1_000, 1);
+        restarted.set_data_dir(dir.clone());
+        assert!(ok(restarted.load_state()));
+        assert_eq!(restarted.panel_snapshot().active_graves, 1);
+        assert_eq!(restarted.panel_snapshot().ttl_ms, 5_000);
+        let recovered =
+            ok(restarted.recover(owner, created.view.id, Some(&created.unlock_key), 2_000));
+        assert_eq!(recovered.items, vec![item("diamond", 3)]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn death_hook_captures_inventory_into_protected_grave() {
+        use sunrise_plugin_sdk::event::dispatch_event;
+        use sunrise_plugin_sdk::events::player::PlayerDeathEvent;
+        use sunrise_plugin_sdk::item::{ItemStack, MaterialId};
+        use sunrise_plugin_sdk::player::{MockPlayer, Player as _};
+        use sunrise_plugin_sdk::spatial::Location;
+        let dir = std::env::temp_dir().join(format!("sunrise-graves-hook-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        ok(std::fs::create_dir_all(&dir));
+        let world = ok(WorldId::new("world"));
+        let mut host = LiveServerHost::new();
+        host.server_mut().set_data_dir(dir.clone());
+        let player = PlayerId::new(12);
+        let mut mock = MockPlayer::new(
+            player,
+            "Alex",
+            Location::at(world.clone(), 10.5, 64.0, -3.5),
+        );
+        ok(mock.inventory_mut().set(
+            0,
+            Some(ok(ItemStack::new(MaterialId::vanilla("diamond"), 5))),
+        ));
+        host.server_mut().add_player(mock);
+        let mut manager = PluginManager::new();
+        let plugin = SunriseGravesPlugin::new();
+        let service = plugin.service();
+        assert!(manager.register(Box::new(plugin)).is_ok());
+        assert!(manager.enable_plugin(PLUGIN_NAME, &mut host).is_ok());
+        let mut event = PlayerDeathEvent {
+            player,
+            drops: Vec::new(),
+            keep_inventory: false,
+            dropped_exp: 0,
+            death_message: None,
+            cancelled: false,
+        };
+        ok(dispatch_event(&mut host, &mut event));
+        assert!(event.keep_inventory);
+        assert!(event.drops.is_empty());
+        let graves = service.active_graves(Some(player), 1);
+        assert_eq!(graves.len(), 1);
+        assert_eq!(graves[0].total_items, 5);
+        let mut inv_empty = false;
+        host.server_mut().with_player(player, &mut |p| {
+            inv_empty = p.inventory().get_contents().iter().all(Option::is_none);
+        });
+        assert!(inv_empty);
+        assert!(manager.disable_plugin(PLUGIN_NAME, &mut host).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn snapshot_contains_no_unlock_keys() {
         let service = GraveService::with_seed(1_000, 44);
         let created = ok(service.create_grave(
@@ -762,7 +1382,12 @@ mod tests {
         assert_eq!(value["active_graves"], 1);
         let _ = format!("{:?}", service.panel_descriptor());
 
+        let dir =
+            std::env::temp_dir().join(format!("sunrise-graves-lifecycle-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
         let mut host = LiveServerHost::new();
+        host.server_mut().set_data_dir(dir.clone());
         let mut manager = PluginManager::new();
         assert!(
             manager
@@ -772,5 +1397,6 @@ mod tests {
         assert!(manager.enable_plugin(PLUGIN_NAME, &mut host).is_ok());
         assert_eq!(manager.state(PLUGIN_NAME), Some(&PluginState::Enabled));
         assert!(manager.disable_plugin(PLUGIN_NAME, &mut host).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

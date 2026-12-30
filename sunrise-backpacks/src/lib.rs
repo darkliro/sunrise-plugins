@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use serde::{Deserialize, Serialize};
@@ -10,11 +11,21 @@ use sunrise_plugin_sdk::admin_panel::{PanelDescriptor, PanelWidget};
 use sunrise_plugin_sdk::command::{ArgSpec, CommandContext, CommandSpec};
 use sunrise_plugin_sdk::component::Component;
 use sunrise_plugin_sdk::error::SdkResult;
+use sunrise_plugin_sdk::event::EventPriority;
+use sunrise_plugin_sdk::events::player::PlayerJoinEvent;
 use sunrise_plugin_sdk::identity::PlayerId;
+use sunrise_plugin_sdk::inventory::Inventory;
+use sunrise_plugin_sdk::item::{ItemStack as SdkItemStack, MaterialId};
 use sunrise_plugin_sdk::plugin::{ApiVersion, CommandResult, PluginMeta};
-use sunrise_plugin_sdk::prelude::{Plugin, PluginContext};
+use sunrise_plugin_sdk::prelude::{Plugin, PluginContext, ServerContext};
+
+mod storage;
+use crate::storage::{atomic_write, confined_read_path, confined_write_path};
 
 pub const PLUGIN_NAME: &str = "sunrise-backpacks";
+pub const ADMIN_PERMISSION: &str = "sunrise.backpacks.admin";
+pub const STATE_FILE: &str = "backpacks-state.json";
+const STATE_VERSION: u32 = 1;
 pub const BACKPACKS_PREFIX: &str = "[Backpacks]";
 pub const DEFAULT_TIER: &str = "default";
 pub const MIN_SLOTS: usize = 9;
@@ -53,6 +64,20 @@ struct PersistedBackpack {
     tier: String,
     capacity: usize,
     slots: Vec<PersistedSlot>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct StoredState {
+    #[serde(default)]
+    version: u32,
+    #[serde(default)]
+    tiers: BTreeMap<String, usize>,
+    #[serde(default)]
+    permission_tiers: BTreeMap<String, String>,
+    #[serde(default)]
+    player_tiers: BTreeMap<PlayerId, String>,
+    #[serde(default)]
+    backpacks: Vec<PersistedBackpack>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -161,6 +186,9 @@ struct BackpackState {
 
 pub struct BackpackService {
     state: Mutex<BackpackState>,
+    data_dir: Mutex<Option<PathBuf>>,
+    write_lock: Arc<Mutex<()>>,
+    last_written_revision: Arc<Mutex<u64>>,
 }
 
 impl BackpackService {
@@ -179,11 +207,179 @@ impl BackpackService {
                 backpacks: BTreeMap::new(),
                 revision: 0,
             }),
+            data_dir: Mutex::new(None),
+            write_lock: Arc::new(Mutex::new(())),
+            last_written_revision: Arc::new(Mutex::new(0)),
         }
     }
 
     fn lock(&self) -> MutexGuard<'_, BackpackState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn set_data_dir(&self, dir: PathBuf) {
+        *self.data_dir.lock().unwrap_or_else(PoisonError::into_inner) = Some(dir);
+    }
+
+    fn persist_entries_locked(state: &BackpackState) -> Vec<PersistedBackpack> {
+        let mut entries = Vec::new();
+        for (owner, backpack) in &state.backpacks {
+            let slots = backpack
+                .slots
+                .iter()
+                .enumerate()
+                .filter_map(|(slot, stack)| {
+                    stack.as_ref().map(|item| PersistedSlot {
+                        slot,
+                        item: item.clone(),
+                    })
+                })
+                .collect();
+            entries.push(PersistedBackpack {
+                owner: owner.0,
+                tier: backpack.tier.clone(),
+                capacity: backpack.capacity,
+                slots,
+            });
+        }
+        entries
+    }
+
+    fn state_snapshot(&self) -> Option<(PathBuf, u64, StoredState)> {
+        let dir = self
+            .data_dir
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()?;
+        let state = self.lock();
+        let stored = StoredState {
+            version: STATE_VERSION,
+            tiers: state.tiers.clone(),
+            permission_tiers: state.permission_tiers.clone(),
+            player_tiers: state.player_tiers.clone(),
+            backpacks: Self::persist_entries_locked(&state),
+        };
+        Some((dir, state.revision, stored))
+    }
+
+    pub fn load_state(&self) -> Result<bool, String> {
+        let Some(dir) = self
+            .data_dir
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+        else {
+            return Ok(false);
+        };
+        let path = confined_read_path(&dir, Path::new(STATE_FILE)).map_err(|e| e.to_string())?;
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(err) => return Err(err.to_string()),
+        };
+        let stored: StoredState =
+            serde_json::from_slice(&bytes).map_err(|err| format!("invalid state: {err}"))?;
+        let mut state = self.lock();
+        if !stored.tiers.is_empty() {
+            if stored
+                .tiers
+                .iter()
+                .any(|(tier, slots)| !valid_tier(tier) || !valid_slots(*slots))
+            {
+                return Err("invalid tier configuration in state".to_owned());
+            }
+            state.tiers = stored.tiers;
+        }
+        if !stored.permission_tiers.is_empty() {
+            state.permission_tiers = stored.permission_tiers;
+        }
+        state.player_tiers = stored.player_tiers;
+        let mut restored = BTreeMap::new();
+        for entry in stored.backpacks {
+            let Some(&tier_capacity) = state.tiers.get(&entry.tier) else {
+                return Err("backpack references unknown tier".to_owned());
+            };
+            if entry.capacity != tier_capacity || !valid_slots(entry.capacity) {
+                return Err("backpack capacity does not match tier".to_owned());
+            }
+            let owner = PlayerId::new(entry.owner);
+            if restored.contains_key(&owner) {
+                return Err("duplicate backpack owner in state".to_owned());
+            }
+            let mut slots = vec![None; entry.capacity];
+            for persisted in entry.slots {
+                if persisted.slot >= entry.capacity
+                    || !valid_item(&persisted.item.id)
+                    || persisted.item.quantity == 0
+                    || persisted.item.quantity > MAX_STACK
+                    || slots[persisted.slot].is_some()
+                {
+                    return Err("invalid backpack slot in state".to_owned());
+                }
+                slots[persisted.slot] = Some(ItemStack {
+                    id: persisted.item.id.trim().to_owned(),
+                    quantity: persisted.item.quantity,
+                });
+            }
+            restored.insert(
+                owner,
+                Backpack {
+                    tier: entry.tier,
+                    capacity: entry.capacity,
+                    slots,
+                },
+            );
+        }
+        state.backpacks = restored;
+        state.revision = state.revision.saturating_add(1);
+        Ok(true)
+    }
+
+    pub fn persist_state(&self) -> Result<(), String> {
+        let Some((dir, revision, stored)) = self.state_snapshot() else {
+            return Ok(());
+        };
+        let _guard = self
+            .write_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let bytes = serde_json::to_vec(&stored).map_err(|err| err.to_string())?;
+        let path = confined_write_path(&dir, Path::new(STATE_FILE)).map_err(|e| e.to_string())?;
+        atomic_write(&path, &bytes).map_err(|e| e.to_string())?;
+        *self
+            .last_written_revision
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = revision;
+        Ok(())
+    }
+
+    pub fn persist_state_async(&self) {
+        let Some((dir, revision, stored)) = self.state_snapshot() else {
+            return;
+        };
+        let write_lock = Arc::clone(&self.write_lock);
+        let last_written = Arc::clone(&self.last_written_revision);
+        std::thread::spawn(move || {
+            let _guard = write_lock.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut last = last_written.lock().unwrap_or_else(PoisonError::into_inner);
+            if revision < *last {
+                return;
+            }
+            let Ok(bytes) = serde_json::to_vec(&stored) else {
+                return;
+            };
+            let Ok(path) = confined_write_path(&dir, Path::new(STATE_FILE)) else {
+                return;
+            };
+            if atomic_write(&path, &bytes).is_ok() {
+                *last = revision;
+            }
+        });
+    }
+
+    #[must_use]
+    pub fn permission_nodes(&self) -> Vec<String> {
+        self.lock().permission_tiers.keys().cloned().collect()
     }
 
     #[must_use]
@@ -217,6 +413,8 @@ impl BackpackService {
             backpack.slots.resize(slots, None);
         }
         state.revision = state.revision.saturating_add(1);
+        drop(state);
+        self.persist_state_async();
         Ok(())
     }
 
@@ -235,6 +433,8 @@ impl BackpackService {
             .permission_tiers
             .insert(permission.trim().to_owned(), tier.to_owned());
         state.revision = state.revision.saturating_add(1);
+        drop(state);
+        self.persist_state_async();
         Ok(())
     }
 
@@ -265,7 +465,12 @@ impl BackpackService {
 
     pub fn set_player_tier(&self, player: PlayerId, tier: &str) -> Result<usize, BackpackError> {
         let mut state = self.lock();
-        Self::set_player_tier_locked(&mut state, player, tier)
+        let result = Self::set_player_tier_locked(&mut state, player, tier);
+        drop(state);
+        if result.is_ok() {
+            self.persist_state_async();
+        }
+        result
     }
 
     /// Selects the largest tier matched by the player's permission nodes.
@@ -289,14 +494,12 @@ impl BackpackService {
                 selected = tier.clone();
             }
         }
-        if state
-            .player_tiers
-            .get(&player)
-            .is_some_and(|existing| existing != &selected)
-        {
-            return Self::set_player_tier_locked(&mut state, player, &selected);
+        let result = Self::set_player_tier_locked(&mut state, player, &selected);
+        drop(state);
+        if result.is_ok() {
+            self.persist_state_async();
         }
-        Self::set_player_tier_locked(&mut state, player, &selected)
+        result
     }
 
     fn ensure_backpack(state: &mut BackpackState, player: PlayerId) -> Backpack {
@@ -364,6 +567,8 @@ impl BackpackService {
         let view = backpack.view(player);
         state.backpacks.insert(player, backpack);
         state.revision = state.revision.saturating_add(1);
+        drop(state);
+        self.persist_state_async();
         Ok(view)
     }
 
@@ -417,6 +622,8 @@ impl BackpackService {
         let view = backpack.view(player);
         state.backpacks.insert(player, backpack);
         state.revision = state.revision.saturating_add(1);
+        drop(state);
+        self.persist_state_async();
         Ok(view)
     }
 
@@ -426,6 +633,8 @@ impl BackpackService {
             backpack.slots.fill(None);
             let view = backpack.view(player);
             state.revision = state.revision.saturating_add(1);
+            drop(state);
+            self.persist_state_async();
             return Ok(view);
         }
         let fallback = Self::ensure_backpack(&mut state, player);
@@ -512,6 +721,8 @@ impl BackpackService {
         let count = restored.len();
         state.backpacks = restored;
         state.revision = state.revision.saturating_add(1);
+        drop(state);
+        self.persist_state_async();
         Ok(count)
     }
 
@@ -627,9 +838,106 @@ impl Default for SunriseBackpacksPlugin {
     }
 }
 
+fn material_for(item: &str) -> Option<MaterialId> {
+    MaterialId::parse(item)
+        .or_else(|_| MaterialId::minecraft(item))
+        .ok()
+}
+
+fn inventory_has(inv: &Inventory, material: &MaterialId, quantity: u32) -> bool {
+    let mut probe = inv.clone();
+    probe.remove_item(material, quantity) == quantity
+}
+
+fn can_fit(inv: &Inventory, items: &[ItemStack]) -> bool {
+    let mut probe = inv.clone();
+    for item in items {
+        let Some(material) = material_for(&item.id) else {
+            return false;
+        };
+        let mut remaining = item.quantity;
+        while remaining > 0 {
+            let chunk = remaining.min(MAX_STACK);
+            let Ok(stack) = SdkItemStack::new(material.clone(), u8::try_from(chunk).unwrap_or(64))
+            else {
+                return false;
+            };
+            if probe.add_item(stack, 64).is_some() {
+                return false;
+            }
+            remaining -= chunk;
+        }
+    }
+    true
+}
+
+fn deliver_items(server: &mut dyn ServerContext, player: PlayerId, items: &[ItemStack]) -> bool {
+    let mut delivered = false;
+    server.with_player(player, &mut |target| {
+        let mut all_fit = true;
+        for item in items {
+            let Some(material) = material_for(&item.id) else {
+                all_fit = false;
+                break;
+            };
+            let mut remaining = item.quantity;
+            while remaining > 0 {
+                let chunk = remaining.min(MAX_STACK);
+                let Ok(stack) =
+                    SdkItemStack::new(material.clone(), u8::try_from(chunk).unwrap_or(64))
+                else {
+                    all_fit = false;
+                    break;
+                };
+                let leftover = target.inventory_mut().add_item(stack, 64);
+                let moved =
+                    leftover.map_or(chunk, |left| chunk.saturating_sub(u32::from(left.amount)));
+                remaining = remaining.saturating_sub(moved);
+                if remaining > 0 {
+                    all_fit = false;
+                    break;
+                }
+            }
+            if !all_fit {
+                break;
+            }
+        }
+        delivered = all_fit;
+    });
+    delivered
+}
+
+fn add_to_inventory(
+    server: &mut dyn ServerContext,
+    player: PlayerId,
+    material: &MaterialId,
+    quantity: u32,
+) -> bool {
+    let mut added = false;
+    server.with_player(player, &mut |target| {
+        let mut remaining = quantity;
+        while remaining > 0 {
+            let chunk = remaining.min(MAX_STACK);
+            let Ok(stack) = SdkItemStack::new(material.clone(), u8::try_from(chunk).unwrap_or(64))
+            else {
+                break;
+            };
+            let leftover = target.inventory_mut().add_item(stack, 64);
+            let moved = leftover.map_or(chunk, |left| chunk.saturating_sub(u32::from(left.amount)));
+            remaining = remaining.saturating_sub(moved);
+            if remaining > 0 {
+                break;
+            }
+        }
+        added = remaining == 0;
+    });
+    added
+}
+
 fn handle_backpacks_command(
     service: &BackpackService,
     ctx: &CommandContext<'_>,
+    server: &mut dyn ServerContext,
     sink: &mut dyn sunrise_plugin_sdk::actor::MessageSink,
 ) -> CommandResult {
     let Some(player) = ctx.actor.player_id() else {
@@ -660,12 +968,29 @@ fn handle_backpacks_command(
             let quantity = ctx.args.get(2).and_then(|raw| raw.parse::<u32>().ok());
             match (item, quantity) {
                 (Some(item), Some(quantity)) => {
-                    service.add_item(player, item, quantity).map(|view| {
-                        format!(
+                    let Some(material) = material_for(item) else {
+                        return reply_backpacks(sink, Err(BackpackError::InvalidItem));
+                    };
+                    let mut has = false;
+                    let online = server.with_player(player, &mut |target| {
+                        has = inventory_has(target.inventory(), &material, quantity);
+                    });
+                    if !online || !has {
+                        return reply_backpacks(sink, Err(BackpackError::NotEnough));
+                    }
+                    server.with_player(player, &mut |target| {
+                        let _ = target.inventory_mut().remove_item(&material, quantity);
+                    });
+                    match service.add_item(player, item, quantity) {
+                        Ok(view) => Ok(format!(
                             "{BACKPACKS_PREFIX} Stored {} x{}. Used {}/{} slots.",
                             item, quantity, view.used_slots, view.capacity
-                        )
-                    })
+                        )),
+                        Err(err) => {
+                            let _ = add_to_inventory(server, player, &material, quantity);
+                            Err(err)
+                        }
+                    }
                 }
                 _ => return CommandResult::Usage("/bp add <item> <qty>".to_owned()),
             }
@@ -675,28 +1000,91 @@ fn handle_backpacks_command(
             let quantity = ctx.args.get(2).and_then(|raw| raw.parse::<u32>().ok());
             match (item, quantity) {
                 (Some(item), Some(quantity)) => {
-                    service.remove_item(player, item, quantity).map(|view| {
-                        format!(
-                            "{BACKPACKS_PREFIX} Removed {} x{}. Used {}/{} slots.",
-                            item, quantity, view.used_slots, view.capacity
-                        )
-                    })
+                    let Some(material) = material_for(item) else {
+                        return reply_backpacks(sink, Err(BackpackError::InvalidItem));
+                    };
+                    let view = service.open(player);
+                    let available: u64 = view
+                        .items
+                        .iter()
+                        .filter(|stack| stack.id == item.trim())
+                        .map(|stack| u64::from(stack.quantity))
+                        .sum();
+                    if available < u64::from(quantity) {
+                        return reply_backpacks(sink, Err(BackpackError::NotEnough));
+                    }
+                    let mut has_room = false;
+                    let online = server.with_player(player, &mut |target| {
+                        has_room = can_fit(
+                            target.inventory(),
+                            &[ItemStack {
+                                id: item.trim().to_owned(),
+                                quantity,
+                            }],
+                        );
+                    });
+                    if !online || !has_room {
+                        return reply_backpacks(sink, Err(BackpackError::Full));
+                    }
+                    match service.remove_item(player, item, quantity) {
+                        Ok(view) => {
+                            if !add_to_inventory(server, player, &material, quantity) {
+                                let _ = service.add_item(player, item, quantity);
+                                return reply_backpacks(sink, Err(BackpackError::Full));
+                            }
+                            Ok(format!(
+                                "{BACKPACKS_PREFIX} Removed {} x{}. Used {}/{} slots.",
+                                item, quantity, view.used_slots, view.capacity
+                            ))
+                        }
+                        Err(err) => Err(err),
+                    }
                 }
                 _ => return CommandResult::Usage("/bp remove <item> <qty>".to_owned()),
             }
         }
-        Some("clear") => service.clear_backpack(player).map(|view| {
-            format!(
-                "{BACKPACKS_PREFIX} Cleared backpack ({} slots).",
-                view.capacity
-            )
-        }),
+        Some("clear") => {
+            let view = service.open(player);
+            if view.items.is_empty() {
+                return reply_backpacks(
+                    sink,
+                    Ok(format!(
+                        "{BACKPACKS_PREFIX} Backpack is already empty ({} slots).",
+                        view.capacity
+                    )),
+                );
+            }
+            let mut has_room = false;
+            let online = server.with_player(player, &mut |target| {
+                has_room = can_fit(target.inventory(), &view.items);
+            });
+            if !online || !has_room {
+                return reply_backpacks(sink, Err(BackpackError::Full));
+            }
+            if !deliver_items(server, player, &view.items) {
+                return reply_backpacks(sink, Err(BackpackError::Full));
+            }
+            match service.clear_backpack(player) {
+                Ok(cleared) => Ok(format!(
+                    "{BACKPACKS_PREFIX} Cleared backpack ({} slots).",
+                    cleared.capacity
+                )),
+                Err(err) => Err(err),
+            }
+        }
         Some(other) => {
             let message = format!("{BACKPACKS_PREFIX} Unknown subcommand '{other}'.");
             sink.send_message(&message);
             return CommandResult::Usage(message);
         }
     };
+    reply_backpacks(sink, result)
+}
+
+fn reply_backpacks(
+    sink: &mut dyn sunrise_plugin_sdk::actor::MessageSink,
+    result: Result<String, BackpackError>,
+) -> CommandResult {
     match result {
         Ok(message) => {
             sink.send_message(&message);
@@ -710,13 +1098,130 @@ fn handle_backpacks_command(
     }
 }
 
+fn resolve_player_arg(server: &mut dyn ServerContext, raw: &str) -> Option<PlayerId> {
+    if let Ok(id) = raw.parse::<u128>() {
+        return Some(PlayerId::new(id));
+    }
+    server.offline_player_by_name(raw).map(|player| player.id())
+}
+
+fn handle_backpacks_admin_command(
+    service: &BackpackService,
+    ctx: &CommandContext<'_>,
+    server: &mut dyn ServerContext,
+    sink: &mut dyn sunrise_plugin_sdk::actor::MessageSink,
+) -> CommandResult {
+    match ctx.args.first().map(String::as_str) {
+        Some("set") => {
+            let (Some(target), Some(tier)) = (ctx.args.get(1), ctx.args.get(2)) else {
+                return CommandResult::Usage("/bpadmin set <player> <tier>".to_owned());
+            };
+            let Some(player) = resolve_player_arg(server, target) else {
+                return reply_backpacks(sink, Err(BackpackError::InvalidPersistence));
+            };
+            match service.set_player_tier(player, tier) {
+                Ok(capacity) => reply_backpacks(
+                    sink,
+                    Ok(format!(
+                        "{BACKPACKS_PREFIX} Player {} tier set to {tier} ({capacity} slots).",
+                        player.0
+                    )),
+                ),
+                Err(err) => reply_backpacks(sink, Err(err)),
+            }
+        }
+        Some("tier") => {
+            let (Some(tier), Some(slots)) = (
+                ctx.args.get(1),
+                ctx.args.get(2).and_then(|raw| raw.parse::<usize>().ok()),
+            ) else {
+                return CommandResult::Usage("/bpadmin tier <tier> <slots>".to_owned());
+            };
+            match service.set_tier_capacity(tier, slots) {
+                Ok(()) => reply_backpacks(
+                    sink,
+                    Ok(format!(
+                        "{BACKPACKS_PREFIX} Tier {tier} now has {slots} slots."
+                    )),
+                ),
+                Err(err) => reply_backpacks(sink, Err(err)),
+            }
+        }
+        Some("bind") => {
+            let (Some(permission), Some(tier)) = (ctx.args.get(1), ctx.args.get(2)) else {
+                return CommandResult::Usage("/bpadmin bind <permission> <tier>".to_owned());
+            };
+            match service.set_permission_tier(permission, tier) {
+                Ok(()) => reply_backpacks(
+                    sink,
+                    Ok(format!(
+                        "{BACKPACKS_PREFIX} Bound permission {permission} to tier {tier}."
+                    )),
+                ),
+                Err(err) => reply_backpacks(sink, Err(err)),
+            }
+        }
+        Some("reload") => match service.load_state() {
+            Ok(loaded) => reply_backpacks(
+                sink,
+                Ok(format!(
+                    "{BACKPACKS_PREFIX} State reloaded (loaded={loaded})."
+                )),
+            ),
+            Err(err) => {
+                let message = format!("{BACKPACKS_PREFIX} Reload failed: {err}");
+                sink.send_message(&message);
+                CommandResult::Error(message)
+            }
+        },
+        Some("status") | None => {
+            let snapshot = service.panel_snapshot();
+            let message = format!(
+                "{BACKPACKS_PREFIX} backpacks={} used_slots={} tiers={} bindings={}",
+                snapshot.backpacks,
+                snapshot.used_slots,
+                snapshot.tiers,
+                snapshot.permission_bindings
+            );
+            sink.send_message(&message);
+            CommandResult::Ok(Some(message))
+        }
+        Some(other) => {
+            let message = format!("{BACKPACKS_PREFIX} Unknown subcommand '{other}'.");
+            sink.send_message(&message);
+            CommandResult::Usage(message)
+        }
+    }
+}
+
+fn register_events(ctx: &mut PluginContext<'_>, service: Arc<BackpackService>) {
+    ctx.subscribe::<PlayerJoinEvent>(EventPriority::Normal, move |event, server| {
+        let nodes = service.permission_nodes();
+        let mut granted = Vec::new();
+        server.with_player(event.player, &mut |target| {
+            for node in &nodes {
+                if target.has_permission(node) || target.is_op() {
+                    granted.push(node.clone());
+                }
+            }
+        });
+        let refs: Vec<&str> = granted.iter().map(String::as_str).collect();
+        let _ = service.assign_by_permissions(event.player, &refs);
+    });
+}
+
 impl Plugin for SunriseBackpacksPlugin {
     fn meta(&self) -> &PluginMeta {
         &self.meta
     }
 
     fn on_enable(&mut self, ctx: &mut PluginContext<'_>) -> SdkResult<()> {
-        let service = Arc::clone(&self.service);
+        self.service.set_data_dir(ctx.data_dir());
+        if let Err(err) = self.service.load_state() {
+            ctx.logger()
+                .warn(PLUGIN_NAME, &format!("failed to load state: {err}"));
+        }
+        let command_service = Arc::clone(&self.service);
         ctx.register_command(
             CommandSpec::new("bp")
                 .description("Open and manage your persistent backpack")
@@ -733,16 +1238,48 @@ impl Plugin for SunriseBackpacksPlugin {
                         .arg(ArgSpec::required("qty")),
                 )
                 .subcommand(CommandSpec::new("clear")),
-            Box::new(move |command_ctx, _server, sink| {
-                handle_backpacks_command(&service, command_ctx, sink)
+            Box::new(move |command_ctx, server, sink| {
+                handle_backpacks_command(&command_service, command_ctx, server, sink)
             }),
         )?;
+        let admin_service = Arc::clone(&self.service);
+        ctx.register_command(
+            CommandSpec::new("bpadmin")
+                .permission(ADMIN_PERMISSION)
+                .description("Manage backpack tiers, bindings and player assignments")
+                .usage("/bpadmin <set|tier|bind|reload|status>")
+                .subcommand(
+                    CommandSpec::new("set")
+                        .arg(ArgSpec::required("player"))
+                        .arg(ArgSpec::required("tier")),
+                )
+                .subcommand(
+                    CommandSpec::new("tier")
+                        .arg(ArgSpec::required("tier"))
+                        .arg(ArgSpec::required("slots")),
+                )
+                .subcommand(
+                    CommandSpec::new("bind")
+                        .arg(ArgSpec::required("permission"))
+                        .arg(ArgSpec::required("tier")),
+                )
+                .subcommand(CommandSpec::new("reload"))
+                .subcommand(CommandSpec::new("status")),
+            Box::new(move |command_ctx, server, sink| {
+                handle_backpacks_admin_command(&admin_service, command_ctx, server, sink)
+            }),
+        )?;
+        register_events(ctx, Arc::clone(&self.service));
         ctx.register_service(Arc::clone(&self.service))?;
         ctx.logger().info(PLUGIN_NAME, "enabled");
         Ok(())
     }
 
     fn on_disable(&mut self, ctx: &mut PluginContext<'_>) -> SdkResult<()> {
+        if let Err(err) = self.service.persist_state() {
+            ctx.logger()
+                .warn(PLUGIN_NAME, &format!("failed to persist state: {err}"));
+        }
         ctx.logger().info(PLUGIN_NAME, "disabled");
         Ok(())
     }
@@ -888,7 +1425,72 @@ mod tests {
     }
 
     #[test]
+    fn crash_restart_restores_tiers_and_backpacks() {
+        let dir =
+            std::env::temp_dir().join(format!("sunrise-backpacks-restart-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        ok(std::fs::create_dir_all(&dir));
+        let service = BackpackService::new();
+        service.set_data_dir(dir.clone());
+        let player = PlayerId::new(8);
+        ok(service.set_tier_capacity("vip", 27));
+        ok(service.assign_by_permissions(player, &["sunrise.backpacks.vip"]));
+        ok(service.add_item(player, "diamond", 12));
+        ok(service.persist_state());
+
+        let restarted = BackpackService::new();
+        restarted.set_data_dir(dir.clone());
+        assert!(ok(restarted.load_state()));
+        let view = restarted.open(player);
+        assert_eq!(view.capacity, 27);
+        assert_eq!(view.used_slots, 1);
+        assert_eq!(view.items[0].quantity, 12);
+        assert_eq!(restarted.tier_capacity("vip"), Some(27));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn join_hook_resizes_by_permission() {
+        use sunrise_plugin_sdk::event::dispatch_event_observe;
+        use sunrise_plugin_sdk::events::player::PlayerJoinEvent;
+        use sunrise_plugin_sdk::identity::WorldId;
+        use sunrise_plugin_sdk::player::MockPlayer;
+        use sunrise_plugin_sdk::spatial::Location;
+        let dir =
+            std::env::temp_dir().join(format!("sunrise-backpacks-join-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        ok(std::fs::create_dir_all(&dir));
+        let mut host = LiveServerHost::new();
+        host.server_mut().set_data_dir(dir.clone());
+        let world = ok(WorldId::new("world"));
+        let player = PlayerId::new(21);
+        let mut mock = MockPlayer::new(player, "Steve", Location::at(world, 0.0, 64.0, 0.0));
+        mock.set_permission("sunrise.backpacks.premium", true);
+        host.server_mut().add_player(mock);
+        let mut manager = PluginManager::new();
+        let plugin = SunriseBackpacksPlugin::new();
+        let service = plugin.service();
+        assert!(manager.register(Box::new(plugin)).is_ok());
+        assert!(manager.enable_plugin(PLUGIN_NAME, &mut host).is_ok());
+        let mut event = PlayerJoinEvent {
+            player,
+            join_message: None,
+        };
+        ok(dispatch_event_observe(&mut host, &mut event));
+        assert_eq!(service.open(player).capacity, 27);
+        assert_eq!(service.open(player).tier, "premium");
+        assert!(manager.disable_plugin(PLUGIN_NAME, &mut host).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn snapshot_has_no_contents_and_lifecycle() {
+        let dir = std::env::temp_dir().join(format!(
+            "sunrise-backpacks-lifecycle-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
         let service = BackpackService::new();
         ok(service.add_item(PlayerId::new(6), "secret_item", 5));
         let json = service.panel_snapshot_json();
@@ -900,6 +1502,7 @@ mod tests {
         let _ = format!("{:?}", service.panel_descriptor());
 
         let mut host = LiveServerHost::new();
+        host.server_mut().set_data_dir(dir.clone());
         let mut manager = PluginManager::new();
         assert!(
             manager
@@ -909,5 +1512,6 @@ mod tests {
         assert!(manager.enable_plugin(PLUGIN_NAME, &mut host).is_ok());
         assert_eq!(manager.state(PLUGIN_NAME), Some(&PluginState::Enabled));
         assert!(manager.disable_plugin(PLUGIN_NAME, &mut host).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

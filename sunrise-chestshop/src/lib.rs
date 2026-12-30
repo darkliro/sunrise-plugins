@@ -3,26 +3,39 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sunrise_plugin_sdk::admin_panel::{PanelDescriptor, PanelWidget};
 use sunrise_plugin_sdk::command::{ArgSpec, CommandContext, CommandSpec};
 use sunrise_plugin_sdk::component::Component;
 use sunrise_plugin_sdk::error::SdkResult;
+use sunrise_plugin_sdk::event::EventPriority;
+use sunrise_plugin_sdk::events::block::{BlockBreakEvent, BlockPlaceEvent};
 use sunrise_plugin_sdk::identity::PlayerId;
+use sunrise_plugin_sdk::inventory::Inventory;
+use sunrise_plugin_sdk::item::{ItemStack, MaterialId};
 use sunrise_plugin_sdk::plugin::{ApiVersion, CommandResult, PluginMeta};
-use sunrise_plugin_sdk::prelude::{Plugin, PluginContext};
+use sunrise_plugin_sdk::prelude::{Plugin, PluginContext, ServerContext};
+use sunrise_plugin_sdk::world_services::EconomyProvider;
+
+mod storage;
+use crate::storage::{atomic_write, confined_read_path, confined_write_path};
 
 pub const PLUGIN_NAME: &str = "sunrise-chestshop";
+pub const ADMIN_PERMISSION: &str = "sunrise.chestshop.admin";
+pub const STATE_FILE: &str = "chestshop-state.json";
+const STATE_VERSION: u32 = 1;
 pub const SHOPS_PREFIX: &str = "[ChestShop]";
 pub const DEFAULT_TAX_PERCENT: u64 = 5;
 pub const MAX_TAX_PERCENT: u64 = 100;
 pub const MAX_PRICE: u64 = 1_000_000_000;
+pub const MAX_STACK: u32 = 64;
 pub const MAX_STOCK: u32 = 576;
 pub const MAX_ITEM_LEN: usize = 64;
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct ShopLocation {
     pub world: String,
     pub x: i32,
@@ -30,7 +43,7 @@ pub struct ShopLocation {
     pub z: i32,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Shop {
     pub id: u64,
     pub owner: PlayerId,
@@ -68,6 +81,9 @@ pub enum ShopError {
     InsufficientStock,
     ShopFull,
     TaxTooHigh,
+    PaymentFailed,
+    InventoryFull,
+    InsufficientItems,
 }
 
 impl fmt::Display for ShopError {
@@ -87,6 +103,11 @@ impl fmt::Display for ShopError {
             Self::InsufficientStock => f.write_str("shop does not have enough stock"),
             Self::ShopFull => f.write_str("shop stock limit reached"),
             Self::TaxTooHigh => f.write_str("tax percentage must be between 0 and 100"),
+            Self::PaymentFailed => f.write_str("economy payment could not be completed"),
+            Self::InventoryFull => f.write_str("player inventory cannot hold that many items"),
+            Self::InsufficientItems => {
+                f.write_str("player inventory does not contain enough items")
+            }
         }
     }
 }
@@ -113,11 +134,40 @@ struct ShopState {
     units_transacted: u64,
     total_gross: u64,
     total_tax: u64,
+    vault_trades: u64,
+    vault_failures: u64,
     revision: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct StoredState {
+    #[serde(default)]
+    version: u32,
+    #[serde(default)]
+    shops: Vec<Shop>,
+    #[serde(default)]
+    next_id: u64,
+    #[serde(default)]
+    tax_percent: u64,
+    #[serde(default)]
+    total_transactions: u64,
+    #[serde(default)]
+    units_transacted: u64,
+    #[serde(default)]
+    total_gross: u64,
+    #[serde(default)]
+    total_tax: u64,
+    #[serde(default)]
+    vault_trades: u64,
+    #[serde(default)]
+    vault_failures: u64,
 }
 
 pub struct ShopService {
     state: Mutex<ShopState>,
+    data_dir: Mutex<Option<PathBuf>>,
+    write_lock: Arc<Mutex<()>>,
+    last_written_revision: Arc<Mutex<u64>>,
 }
 
 impl ShopService {
@@ -137,13 +187,129 @@ impl ShopService {
                 units_transacted: 0,
                 total_gross: 0,
                 total_tax: 0,
+                vault_trades: 0,
+                vault_failures: 0,
                 revision: 0,
             }),
+            data_dir: Mutex::new(None),
+            write_lock: Arc::new(Mutex::new(())),
+            last_written_revision: Arc::new(Mutex::new(0)),
         }
     }
 
     fn lock(&self) -> MutexGuard<'_, ShopState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn set_data_dir(&self, dir: PathBuf) {
+        *self.data_dir.lock().unwrap_or_else(PoisonError::into_inner) = Some(dir);
+    }
+
+    fn state_snapshot(&self) -> Option<(PathBuf, u64, StoredState)> {
+        let dir = self
+            .data_dir
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()?;
+        let state = self.lock();
+        let stored = StoredState {
+            version: STATE_VERSION,
+            shops: state.shops.values().cloned().collect(),
+            next_id: state.next_id,
+            tax_percent: state.tax_percent,
+            total_transactions: state.total_transactions,
+            units_transacted: state.units_transacted,
+            total_gross: state.total_gross,
+            total_tax: state.total_tax,
+            vault_trades: state.vault_trades,
+            vault_failures: state.vault_failures,
+        };
+        Some((dir, state.revision, stored))
+    }
+
+    pub fn load_state(&self) -> Result<bool, String> {
+        let Some(dir) = self
+            .data_dir
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+        else {
+            return Ok(false);
+        };
+        let path = confined_read_path(&dir, Path::new(STATE_FILE)).map_err(|e| e.to_string())?;
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(err) => return Err(err.to_string()),
+        };
+        let stored: StoredState =
+            serde_json::from_slice(&bytes).map_err(|err| format!("invalid state: {err}"))?;
+        let mut state = self.lock();
+        state.shops = stored
+            .shops
+            .into_iter()
+            .map(|shop| (shop.id, shop))
+            .collect();
+        state.next_id = stored.next_id.max(
+            state
+                .shops
+                .keys()
+                .copied()
+                .max()
+                .unwrap_or(0)
+                .saturating_add(1),
+        );
+        state.tax_percent = stored.tax_percent.min(MAX_TAX_PERCENT);
+        state.total_transactions = stored.total_transactions;
+        state.units_transacted = stored.units_transacted;
+        state.total_gross = stored.total_gross;
+        state.total_tax = stored.total_tax;
+        state.vault_trades = stored.vault_trades;
+        state.vault_failures = stored.vault_failures;
+        state.revision = state.revision.saturating_add(1);
+        Ok(true)
+    }
+
+    pub fn persist_state(&self) -> Result<(), String> {
+        let Some((dir, revision, stored)) = self.state_snapshot() else {
+            return Ok(());
+        };
+        let _guard = self
+            .write_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let bytes = serde_json::to_vec(&stored).map_err(|err| err.to_string())?;
+        let path = confined_write_path(&dir, Path::new(STATE_FILE)).map_err(|e| e.to_string())?;
+        atomic_write(&path, &bytes).map_err(|e| e.to_string())?;
+        *self
+            .last_written_revision
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = revision;
+        Ok(())
+    }
+
+    pub fn persist_state_async(&self) {
+        let Some((dir, revision, stored)) = self.state_snapshot() else {
+            return;
+        };
+        let write_lock = Arc::clone(&self.write_lock);
+        let last_written = Arc::clone(&self.last_written_revision);
+        std::thread::spawn(move || {
+            let _guard = write_lock.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut last = last_written.lock().unwrap_or_else(PoisonError::into_inner);
+            if revision < *last {
+                return;
+            }
+            let Ok(bytes) = serde_json::to_vec(&stored) else {
+                return;
+            };
+            let Ok(path) = confined_write_path(&dir, Path::new(STATE_FILE)) else {
+                return;
+            };
+            if atomic_write(&path, &bytes).is_ok() {
+                *last = revision;
+            }
+        });
     }
 
     pub fn set_tax_percent(&self, tax_percent: u64) -> Result<(), ShopError> {
@@ -153,6 +319,8 @@ impl ShopService {
         let mut state = self.lock();
         state.tax_percent = tax_percent;
         state.revision = state.revision.saturating_add(1);
+        drop(state);
+        self.persist_state_async();
         Ok(())
     }
 
@@ -194,6 +362,8 @@ impl ShopService {
         };
         state.shops.insert(id, shop.clone());
         state.revision = state.revision.saturating_add(1);
+        drop(state);
+        self.persist_state_async();
         Ok(shop)
     }
 
@@ -209,6 +379,8 @@ impl ShopService {
             return Err(ShopError::UnknownShop);
         };
         state.revision = state.revision.saturating_add(1);
+        drop(state);
+        self.persist_state_async();
         Ok(removed)
     }
 
@@ -232,6 +404,8 @@ impl ShopService {
         shop.stock = new_stock;
         let updated = shop.clone();
         state.revision = state.revision.saturating_add(1);
+        drop(state);
+        self.persist_state_async();
         Ok(updated)
     }
 
@@ -257,6 +431,8 @@ impl ShopService {
         shop.stock -= quantity;
         let updated = shop.clone();
         state.revision = state.revision.saturating_add(1);
+        drop(state);
+        self.persist_state_async();
         Ok(updated)
     }
 
@@ -288,6 +464,8 @@ impl ShopService {
         state.total_gross = state.total_gross.saturating_add(gross);
         state.total_tax = state.total_tax.saturating_add(tax);
         state.revision = state.revision.saturating_add(1);
+        drop(state);
+        self.persist_state_async();
         Ok(TradeReceipt {
             shop_id: id,
             actor: buyer,
@@ -337,6 +515,8 @@ impl ShopService {
         state.total_gross = state.total_gross.saturating_add(gross);
         state.total_tax = state.total_tax.saturating_add(tax);
         state.revision = state.revision.saturating_add(1);
+        drop(state);
+        self.persist_state_async();
         Ok(TradeReceipt {
             shop_id: id,
             actor: seller,
@@ -353,6 +533,85 @@ impl ShopService {
     #[must_use]
     pub fn shop(&self, id: u64) -> Option<Shop> {
         self.lock().shops.get(&id).cloned()
+    }
+
+    #[must_use]
+    pub fn shop_at(&self, world: &str, x: i32, y: i32, z: i32) -> Option<Shop> {
+        let state = self.lock();
+        state
+            .shops
+            .values()
+            .find(|shop| {
+                shop.location.world == world
+                    && shop.location.x == x
+                    && shop.location.y == y
+                    && shop.location.z == z
+            })
+            .cloned()
+    }
+
+    #[must_use]
+    pub fn search(&self, query: &str) -> Vec<Shop> {
+        let needle = query.trim().to_ascii_lowercase();
+        self.lock()
+            .shops
+            .values()
+            .filter(|shop| {
+                needle.is_empty()
+                    || shop.item.to_ascii_lowercase().contains(&needle)
+                    || shop.location.world.to_ascii_lowercase().contains(&needle)
+                    || shop.owner.0.to_string().contains(&needle)
+            })
+            .cloned()
+            .collect()
+    }
+
+    pub fn record_vault_outcome(&self, success: bool) {
+        let mut state = self.lock();
+        if success {
+            state.vault_trades = state.vault_trades.saturating_add(1);
+        } else {
+            state.vault_failures = state.vault_failures.saturating_add(1);
+        }
+        state.revision = state.revision.saturating_add(1);
+        drop(state);
+        self.persist_state_async();
+    }
+
+    pub fn force_remove(&self, id: u64) -> Option<Shop> {
+        let mut state = self.lock();
+        let removed = state.shops.remove(&id);
+        if removed.is_some() {
+            state.revision = state.revision.saturating_add(1);
+        }
+        drop(state);
+        if removed.is_some() {
+            self.persist_state_async();
+        }
+        removed
+    }
+
+    pub fn remove_shop_at(&self, world: &str, x: i32, y: i32, z: i32) -> Option<Shop> {
+        let mut state = self.lock();
+        let id = state
+            .shops
+            .values()
+            .find(|shop| {
+                shop.location.world == world
+                    && shop.location.x == x
+                    && shop.location.y == y
+                    && shop.location.z == z
+            })
+            .map(|shop| shop.id)?;
+        let removed = state.shops.remove(&id);
+        if removed.is_some() {
+            state.revision = state.revision.saturating_add(1);
+        }
+        drop(state);
+        if removed.is_some() {
+            self.persist_state_async();
+        }
+        removed
     }
 
     #[must_use]
@@ -377,6 +636,8 @@ impl ShopService {
             units_transacted: state.units_transacted,
             total_gross: state.total_gross,
             total_tax: state.total_tax,
+            vault_trades: state.vault_trades,
+            vault_failures: state.vault_failures,
             tax_percent: state.tax_percent,
             revision: state.revision,
         }
@@ -430,6 +691,8 @@ pub struct ShopPanelSnapshot {
     pub units_transacted: u64,
     pub total_gross: u64,
     pub total_tax: u64,
+    pub vault_trades: u64,
+    pub vault_failures: u64,
     pub tax_percent: u64,
     pub revision: u64,
 }
@@ -504,9 +767,67 @@ fn parse_u32(raw: Option<&String>) -> Option<u32> {
     raw.and_then(|value| value.parse::<u32>().ok())
 }
 
+fn material_for(item: &str) -> Option<MaterialId> {
+    MaterialId::parse(item)
+        .or_else(|_| MaterialId::minecraft(item))
+        .ok()
+}
+
+fn can_fit_items(inv: &Inventory, material: &MaterialId, quantity: u32) -> bool {
+    let mut probe = inv.clone();
+    let mut remaining = quantity;
+    while remaining > 0 {
+        let chunk = remaining.min(MAX_STACK);
+        let Ok(stack) = ItemStack::new(material.clone(), u8::try_from(chunk).unwrap_or(64)) else {
+            return false;
+        };
+        if probe.add_item(stack, 64).is_some() {
+            return false;
+        }
+        remaining -= chunk;
+    }
+    true
+}
+
+fn deliver_items(
+    server: &mut dyn ServerContext,
+    player: PlayerId,
+    material: &MaterialId,
+    quantity: u32,
+) -> bool {
+    let mut ok = false;
+    server.with_player(player, &mut |target| {
+        let mut remaining = quantity;
+        let mut all_fit = true;
+        while remaining > 0 {
+            let chunk = remaining.min(MAX_STACK);
+            let Ok(stack) = ItemStack::new(material.clone(), u8::try_from(chunk).unwrap_or(64))
+            else {
+                all_fit = false;
+                break;
+            };
+            let leftover = target.inventory_mut().add_item(stack, 64);
+            let moved = leftover.map_or(chunk, |left| chunk.saturating_sub(u32::from(left.amount)));
+            remaining = remaining.saturating_sub(moved);
+            if remaining > 0 {
+                all_fit = false;
+                break;
+            }
+        }
+        ok = all_fit;
+    });
+    ok
+}
+
+fn inventory_has(inv: &Inventory, material: &MaterialId, quantity: u32) -> bool {
+    let mut probe = inv.clone();
+    probe.remove_item(material, quantity) == quantity
+}
+
 fn handle_shop_command(
     service: &ShopService,
     ctx: &CommandContext<'_>,
+    server: &mut dyn ServerContext,
     sink: &mut dyn sunrise_plugin_sdk::actor::MessageSink,
 ) -> CommandResult {
     let Some(player) = ctx.actor.player_id() else {
@@ -528,6 +849,22 @@ fn handle_shop_command(
                             shop.id, shop.item, shop.stock, shop.buy_price, shop.sell_price
                         )
                     })
+                    .collect();
+                format!("{SHOPS_PREFIX} {}", lines.join(" | "))
+            };
+            sink.send_message(&message);
+            CommandResult::Ok(Some(message))
+        }
+        Some("search") => {
+            let query = ctx.args.get(1).map_or("", String::as_str);
+            let shops = service.search(query);
+            let message = if shops.is_empty() {
+                format!("{SHOPS_PREFIX} No shops match '{query}'.")
+            } else {
+                let lines: Vec<String> = shops
+                    .iter()
+                    .take(20)
+                    .map(|shop| format!("#{} {} stock {}", shop.id, shop.item, shop.stock))
                     .collect();
                 format!("{SHOPS_PREFIX} {}", lines.join(" | "))
             };
@@ -563,15 +900,61 @@ fn handle_shop_command(
             else {
                 return CommandResult::Usage("/shop buy <id> <qty>".to_owned());
             };
-            reply(
-                sink,
-                service.buy(player, id, quantity).map(|receipt| {
-                    format!(
-                        "{SHOPS_PREFIX} Bought {} {} for {} (tax {}, net {} paid to owner).",
-                        receipt.quantity, receipt.item, receipt.gross, receipt.tax, receipt.net
+            let Some(shop) = service.shop(id) else {
+                return reply(sink, Err::<String, _>(ShopError::UnknownShop));
+            };
+            let Some(material) = material_for(&shop.item) else {
+                return reply(sink, Err::<String, _>(ShopError::InvalidItem));
+            };
+            let Some(provider) = server.services().get::<Arc<dyn EconomyProvider>>() else {
+                service.record_vault_outcome(false);
+                return reply(sink, Err::<String, _>(ShopError::PaymentFailed));
+            };
+            if shop.owner == player {
+                return reply(sink, Err::<String, _>(ShopError::OwnerCannotTrade));
+            }
+            let gross = shop.buy_price.saturating_mul(u64::from(quantity));
+            if provider.withdraw(player, gross as f64).is_err() {
+                service.record_vault_outcome(false);
+                return reply(sink, Err::<String, _>(ShopError::PaymentFailed));
+            }
+            let mut fits = false;
+            let ok_player = server.with_player(player, &mut |target| {
+                fits = can_fit_items(target.inventory(), &material, quantity);
+            });
+            if !ok_player || !fits {
+                let _ = provider.deposit(player, gross as f64);
+                service.record_vault_outcome(false);
+                return reply(sink, Err::<String, _>(ShopError::InventoryFull));
+            }
+            match service.buy(player, id, quantity) {
+                Ok(receipt) => {
+                    let delivered = deliver_items(server, player, &material, quantity);
+                    if !delivered {
+                        let _ = provider.deposit(player, receipt.gross as f64);
+                        service.record_vault_outcome(false);
+                        return reply(sink, Err::<String, _>(ShopError::InventoryFull));
+                    }
+                    if provider.deposit(shop.owner, receipt.net as f64).is_err() {
+                        let _ = provider.deposit(player, receipt.gross as f64);
+                        service.record_vault_outcome(false);
+                        return reply(sink, Err::<String, _>(ShopError::PaymentFailed));
+                    }
+                    service.record_vault_outcome(true);
+                    reply(
+                        sink,
+                        Ok(format!(
+                            "{SHOPS_PREFIX} Bought {} {} for {} (tax {}, net {} paid to owner).",
+                            receipt.quantity, receipt.item, receipt.gross, receipt.tax, receipt.net
+                        )),
                     )
-                }),
-            )
+                }
+                Err(err) => {
+                    let _ = provider.deposit(player, gross as f64);
+                    service.record_vault_outcome(false);
+                    reply(sink, Err::<String, _>(err))
+                }
+            }
         }
         Some("sell") => {
             let (Some(id), Some(quantity)) =
@@ -579,15 +962,51 @@ fn handle_shop_command(
             else {
                 return CommandResult::Usage("/shop sell <id> <qty>".to_owned());
             };
-            reply(
-                sink,
-                service.sell(player, id, quantity).map(|receipt| {
-                    format!(
-                        "{SHOPS_PREFIX} Sold {} {} for {} (tax {}, net {}).",
-                        receipt.quantity, receipt.item, receipt.gross, receipt.tax, receipt.net
+            let Some(shop) = service.shop(id) else {
+                return reply(sink, Err::<String, _>(ShopError::UnknownShop));
+            };
+            let Some(material) = material_for(&shop.item) else {
+                return reply(sink, Err::<String, _>(ShopError::InvalidItem));
+            };
+            let Some(provider) = server.services().get::<Arc<dyn EconomyProvider>>() else {
+                service.record_vault_outcome(false);
+                return reply(sink, Err::<String, _>(ShopError::PaymentFailed));
+            };
+            if shop.owner == player {
+                return reply(sink, Err::<String, _>(ShopError::OwnerCannotTrade));
+            }
+            let mut has = false;
+            let ok_player = server.with_player(player, &mut |target| {
+                has = inventory_has(target.inventory(), &material, quantity);
+            });
+            if !ok_player || !has {
+                return reply(sink, Err::<String, _>(ShopError::InsufficientItems));
+            }
+            server.with_player(player, &mut |target| {
+                let _ = target.inventory_mut().remove_item(&material, quantity);
+            });
+            match service.sell(player, id, quantity) {
+                Ok(receipt) => {
+                    if provider.deposit(player, receipt.net as f64).is_err() {
+                        let _ = deliver_items(server, player, &material, quantity);
+                        service.record_vault_outcome(false);
+                        return reply(sink, Err::<String, _>(ShopError::PaymentFailed));
+                    }
+                    service.record_vault_outcome(true);
+                    reply(
+                        sink,
+                        Ok(format!(
+                            "{SHOPS_PREFIX} Sold {} {} for {} (tax {}, net {}).",
+                            receipt.quantity, receipt.item, receipt.gross, receipt.tax, receipt.net
+                        )),
                     )
-                }),
-            )
+                }
+                Err(err) => {
+                    let _ = deliver_items(server, player, &material, quantity);
+                    service.record_vault_outcome(false);
+                    reply(sink, Err::<String, _>(err))
+                }
+            }
         }
         Some("remove") => {
             let Some(id) = parse_u64(ctx.args.get(1)) else {
@@ -654,12 +1073,12 @@ fn handle_shop_command(
                     "/shop create <item> <buy> <sell> <stock> <x> <y> <z>".to_owned(),
                 );
             };
-            let location = ShopLocation {
-                world: "world".to_owned(),
-                x,
-                y,
-                z,
-            };
+            let world = ctx
+                .args
+                .get(8)
+                .cloned()
+                .unwrap_or_else(|| "world".to_owned());
+            let location = ShopLocation { world, x, y, z };
             reply(
                 sink,
                 service
@@ -680,60 +1099,197 @@ fn handle_shop_command(
     }
 }
 
+fn handle_shop_admin_command(
+    service: &ShopService,
+    ctx: &CommandContext<'_>,
+    sink: &mut dyn sunrise_plugin_sdk::actor::MessageSink,
+) -> CommandResult {
+    let usage = "/shopadmin <reload|tax|search|remove|status>";
+    match ctx.args.first().map(String::as_str) {
+        Some("reload") => match service.load_state() {
+            Ok(loaded) => reply(
+                sink,
+                Ok(format!(
+                    "{SHOPS_PREFIX} State reloaded (loaded={loaded}, shops={}).",
+                    service.list_shops().len()
+                )),
+            ),
+            Err(err) => {
+                let message = format!("{SHOPS_PREFIX} reload failed: {err}");
+                sink.send_message(&message);
+                CommandResult::Error(message)
+            }
+        },
+        Some("tax") => {
+            let Some(percent) = parse_u64(ctx.args.get(1)) else {
+                return CommandResult::Usage("/shopadmin tax <percent>".to_owned());
+            };
+            reply(
+                sink,
+                service
+                    .set_tax_percent(percent)
+                    .map(|()| format!("{SHOPS_PREFIX} Tax set to {percent}%.")),
+            )
+        }
+        Some("search") => {
+            let query = ctx.args.get(1).map_or("", String::as_str);
+            let shops = service.search(query);
+            let message = format!("{SHOPS_PREFIX} {} shops match '{query}'.", shops.len());
+            sink.send_message(&message);
+            CommandResult::Ok(Some(message))
+        }
+        Some("remove") => {
+            let Some(id) = parse_u64(ctx.args.get(1)) else {
+                return CommandResult::Usage("/shopadmin remove <id>".to_owned());
+            };
+            match service.force_remove(id) {
+                Some(shop) => reply(
+                    sink,
+                    Ok(format!(
+                        "{SHOPS_PREFIX} Force-removed shop #{} ({}).",
+                        shop.id, shop.item
+                    )),
+                ),
+                None => reply(sink, Err::<String, _>(ShopError::UnknownShop)),
+            }
+        }
+        Some("status") | None => {
+            let snapshot = service.panel_snapshot();
+            let message = format!(
+                "{SHOPS_PREFIX} shops={} transactions={} tax={}% vault_trades={} vault_failures={}",
+                snapshot.shops,
+                snapshot.total_transactions,
+                snapshot.tax_percent,
+                snapshot.vault_trades,
+                snapshot.vault_failures
+            );
+            sink.send_message(&message);
+            CommandResult::Ok(Some(message))
+        }
+        Some(other) => {
+            let message = format!("{SHOPS_PREFIX} Unknown subcommand '{other}'. Usage: {usage}");
+            sink.send_message(&message);
+            CommandResult::Usage(message)
+        }
+    }
+}
+
+fn register_events(ctx: &mut PluginContext<'_>, service: Arc<ShopService>) {
+    let break_service = Arc::clone(&service);
+    ctx.subscribe::<BlockBreakEvent>(EventPriority::Normal, move |event, _server| {
+        if event.cancelled {
+            return;
+        }
+        let world = event.world.as_str().to_owned();
+        if let Some(shop) = break_service.shop_at(&world, event.pos.x, event.pos.y, event.pos.z) {
+            if shop.owner == event.player {
+                let _ = break_service.remove_shop_at(&world, event.pos.x, event.pos.y, event.pos.z);
+            } else {
+                event.cancelled = true;
+            }
+        }
+    });
+    let place_service = Arc::clone(&service);
+    ctx.subscribe::<BlockPlaceEvent>(EventPriority::Normal, move |event, _server| {
+        if event.cancelled {
+            return;
+        }
+        let world = event.world.as_str();
+        if place_service
+            .shop_at(world, event.pos.x, event.pos.y, event.pos.z)
+            .is_some()
+        {
+            event.cancelled = true;
+        }
+    });
+}
+
+fn register_commands(ctx: &mut PluginContext<'_>, service: Arc<ShopService>) -> SdkResult<()> {
+    let command_service = Arc::clone(&service);
+    ctx.register_command(
+        CommandSpec::new("shop")
+            .description("Browse and trade at player chest shops")
+            .usage("/shop <list|search|info|buy|sell|remove|restock|withdraw|create>")
+            .subcommand(CommandSpec::new("list"))
+            .subcommand(CommandSpec::new("search").arg(ArgSpec::required("query")))
+            .subcommand(CommandSpec::new("info").arg(ArgSpec::required("id")))
+            .subcommand(
+                CommandSpec::new("buy")
+                    .arg(ArgSpec::required("id"))
+                    .arg(ArgSpec::required("qty")),
+            )
+            .subcommand(
+                CommandSpec::new("sell")
+                    .arg(ArgSpec::required("id"))
+                    .arg(ArgSpec::required("qty")),
+            )
+            .subcommand(CommandSpec::new("remove").arg(ArgSpec::required("id")))
+            .subcommand(
+                CommandSpec::new("restock")
+                    .arg(ArgSpec::required("id"))
+                    .arg(ArgSpec::required("qty")),
+            )
+            .subcommand(
+                CommandSpec::new("withdraw")
+                    .arg(ArgSpec::required("id"))
+                    .arg(ArgSpec::required("qty")),
+            )
+            .subcommand(
+                CommandSpec::new("create")
+                    .arg(ArgSpec::required("item"))
+                    .arg(ArgSpec::required("buy"))
+                    .arg(ArgSpec::required("sell"))
+                    .arg(ArgSpec::required("stock"))
+                    .arg(ArgSpec::required("x"))
+                    .arg(ArgSpec::required("y"))
+                    .arg(ArgSpec::required("z"))
+                    .arg(ArgSpec::optional("world")),
+            ),
+        Box::new(move |command_ctx, server, sink| {
+            handle_shop_command(&command_service, command_ctx, server, sink)
+        }),
+    )?;
+    let admin_service = Arc::clone(&service);
+    ctx.register_command(
+        CommandSpec::new("shopadmin")
+            .permission(ADMIN_PERMISSION)
+            .description("Manage chest shops and inspect status")
+            .usage("/shopadmin <reload|tax|search|remove|status>")
+            .subcommand(CommandSpec::new("reload"))
+            .subcommand(CommandSpec::new("tax").arg(ArgSpec::required("percent")))
+            .subcommand(CommandSpec::new("search").arg(ArgSpec::required("query")))
+            .subcommand(CommandSpec::new("remove").arg(ArgSpec::required("id")))
+            .subcommand(CommandSpec::new("status")),
+        Box::new(move |command_ctx, _server, sink| {
+            handle_shop_admin_command(&admin_service, command_ctx, sink)
+        }),
+    )?;
+    Ok(())
+}
+
 impl Plugin for SunriseChestShopPlugin {
     fn meta(&self) -> &PluginMeta {
         &self.meta
     }
 
     fn on_enable(&mut self, ctx: &mut PluginContext<'_>) -> SdkResult<()> {
-        let service = Arc::clone(&self.service);
-        ctx.register_command(
-            CommandSpec::new("shop")
-                .description("Browse and trade at player chest shops")
-                .usage("/shop <list|info|buy|sell|remove|restock|withdraw|create>")
-                .subcommand(CommandSpec::new("list"))
-                .subcommand(CommandSpec::new("info").arg(ArgSpec::required("id")))
-                .subcommand(
-                    CommandSpec::new("buy")
-                        .arg(ArgSpec::required("id"))
-                        .arg(ArgSpec::required("qty")),
-                )
-                .subcommand(
-                    CommandSpec::new("sell")
-                        .arg(ArgSpec::required("id"))
-                        .arg(ArgSpec::required("qty")),
-                )
-                .subcommand(CommandSpec::new("remove").arg(ArgSpec::required("id")))
-                .subcommand(
-                    CommandSpec::new("restock")
-                        .arg(ArgSpec::required("id"))
-                        .arg(ArgSpec::required("qty")),
-                )
-                .subcommand(
-                    CommandSpec::new("withdraw")
-                        .arg(ArgSpec::required("id"))
-                        .arg(ArgSpec::required("qty")),
-                )
-                .subcommand(
-                    CommandSpec::new("create")
-                        .arg(ArgSpec::required("item"))
-                        .arg(ArgSpec::required("buy"))
-                        .arg(ArgSpec::required("sell"))
-                        .arg(ArgSpec::required("stock"))
-                        .arg(ArgSpec::required("x"))
-                        .arg(ArgSpec::required("y"))
-                        .arg(ArgSpec::required("z")),
-                ),
-            Box::new(move |command_ctx, _server, sink| {
-                handle_shop_command(&service, command_ctx, sink)
-            }),
-        )?;
+        self.service.set_data_dir(ctx.data_dir());
+        if let Err(err) = self.service.load_state() {
+            ctx.logger()
+                .warn(PLUGIN_NAME, &format!("failed to load state: {err}"));
+        }
+        register_commands(ctx, Arc::clone(&self.service))?;
+        register_events(ctx, Arc::clone(&self.service));
         ctx.register_service(Arc::clone(&self.service))?;
         ctx.logger().info(PLUGIN_NAME, "enabled");
         Ok(())
     }
 
     fn on_disable(&mut self, ctx: &mut PluginContext<'_>) -> SdkResult<()> {
+        if let Err(err) = self.service.persist_state() {
+            ctx.logger()
+                .warn(PLUGIN_NAME, &format!("failed to persist state: {err}"));
+        }
         ctx.logger().info(PLUGIN_NAME, "disabled");
         Ok(())
     }
@@ -858,8 +1414,104 @@ mod tests {
     }
 
     #[test]
-    fn enable_disable_round_trip() {
+    fn crash_restart_restores_shops_and_vault_totals() {
+        let dir =
+            std::env::temp_dir().join(format!("sunrise-chestshop-restart-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        ok(std::fs::create_dir_all(&dir));
+        let service = ShopService::with_tax_percent(8);
+        service.set_data_dir(dir.clone());
+        let owner = PlayerId::new(1);
+        let buyer = PlayerId::new(2);
+        let shop = ok(service.create_shop(owner, "diamond", 100, 40, 10, location(4)));
+        ok(service.buy(buyer, shop.id, 2));
+        service.record_vault_outcome(true);
+        ok(service.persist_state());
+
+        let restarted = ShopService::new();
+        restarted.set_data_dir(dir.clone());
+        assert!(ok(restarted.load_state()));
+        assert_eq!(restarted.tax_percent(), 8);
+        assert_eq!(restarted.shop(shop.id).map(|s| s.stock), Some(8));
+        assert_eq!(restarted.panel_snapshot().total_transactions, 1);
+        assert_eq!(restarted.panel_snapshot().vault_trades, 1);
+        assert_eq!(restarted.search("diamond").len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn break_and_place_protection_hooks() {
+        use sunrise_plugin_sdk::event::dispatch_event;
+        use sunrise_plugin_sdk::events::block::{BlockBreakEvent, BlockPlaceEvent};
+        use sunrise_plugin_sdk::identity::WorldId;
+        use sunrise_plugin_sdk::item::MaterialId;
+        use sunrise_plugin_sdk::spatial::BlockPos;
+        use sunrise_plugin_sdk::world::BlockState;
+
+        let dir =
+            std::env::temp_dir().join(format!("sunrise-chestshop-hook-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        ok(std::fs::create_dir_all(&dir));
         let mut host = LiveServerHost::new();
+        host.server_mut().set_data_dir(dir.clone());
+        let mut manager = PluginManager::new();
+        let plugin = SunriseChestShopPlugin::new();
+        let service = plugin.service();
+        assert!(manager.register(Box::new(plugin)).is_ok());
+        assert!(manager.enable_plugin(PLUGIN_NAME, &mut host).is_ok());
+        let owner = PlayerId::new(1);
+        let intruder = PlayerId::new(2);
+        let shop = ok(service.create_shop(owner, "diamond", 100, 40, 10, location(5)));
+        let world = ok(WorldId::new("world"));
+        let mut event = BlockBreakEvent {
+            pos: BlockPos::new(5, 64, 0),
+            world: world.clone(),
+            block: BlockState::new(MaterialId::vanilla("chest")),
+            player: intruder,
+            drop_items: true,
+            exp_to_drop: 0,
+            cancelled: false,
+        };
+        ok(dispatch_event(&mut host, &mut event));
+        assert!(event.cancelled);
+        assert!(service.shop(shop.id).is_some());
+        let mut place = BlockPlaceEvent {
+            pos: BlockPos::new(5, 64, 0),
+            world: world.clone(),
+            block: BlockState::new(MaterialId::vanilla("stone")),
+            replaced_state: BlockState::new(MaterialId::vanilla("chest")),
+            player: owner,
+            hand: sunrise_plugin_sdk::entity::EquipmentSlot::Hand,
+            cancelled: false,
+        };
+        ok(dispatch_event(&mut host, &mut place));
+        assert!(place.cancelled);
+        let mut own_break = BlockBreakEvent {
+            pos: BlockPos::new(5, 64, 0),
+            world,
+            block: BlockState::new(MaterialId::vanilla("chest")),
+            player: owner,
+            drop_items: true,
+            exp_to_drop: 0,
+            cancelled: false,
+        };
+        ok(dispatch_event(&mut host, &mut own_break));
+        assert!(!own_break.cancelled);
+        assert!(service.shop(shop.id).is_none());
+        assert!(manager.disable_plugin(PLUGIN_NAME, &mut host).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn enable_disable_round_trip() {
+        let dir = std::env::temp_dir().join(format!(
+            "sunrise-chestshop-roundtrip-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        ok(std::fs::create_dir_all(&dir));
+        let mut host = LiveServerHost::new();
+        host.server_mut().set_data_dir(dir.clone());
         let mut manager = PluginManager::new();
         assert!(
             manager
@@ -869,5 +1521,6 @@ mod tests {
         assert!(manager.enable_plugin(PLUGIN_NAME, &mut host).is_ok());
         assert_eq!(manager.state(PLUGIN_NAME), Some(&PluginState::Enabled));
         assert!(manager.disable_plugin(PLUGIN_NAME, &mut host).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
