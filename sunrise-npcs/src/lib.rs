@@ -3,24 +3,39 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use sunrise_plugin_sdk::admin_panel::{PanelDescriptor, PanelWidget};
 use sunrise_plugin_sdk::brigadier::ArgumentType;
 use sunrise_plugin_sdk::command::{ArgSpec, CommandContext, CommandSpec};
 use sunrise_plugin_sdk::component::Component;
-use sunrise_plugin_sdk::custom_entity::{CustomEntityHandle, CustomEntityOwner};
-use sunrise_plugin_sdk::error::SdkResult;
+use sunrise_plugin_sdk::config::{ConfigStore, ScopedConfigStore};
+use sunrise_plugin_sdk::custom_entity::{CustomEntityHandle, CustomEntityHost, CustomEntityOwner};
+use sunrise_plugin_sdk::error::{SdkError, SdkResult};
+use sunrise_plugin_sdk::event::EventPriority;
+use sunrise_plugin_sdk::events::player::{PlayerInteractEntityEvent, PlayerJoinEvent};
 use sunrise_plugin_sdk::identity::{PlayerId, WorldId};
 use sunrise_plugin_sdk::nbt::{NbtCompound, NbtValue};
+use sunrise_plugin_sdk::pdc::NamespacedKey;
 use sunrise_plugin_sdk::plugin::{ApiVersion, CommandResult, PluginMeta};
 use sunrise_plugin_sdk::prelude::{Plugin, PluginContext, ServerContext};
 use sunrise_plugin_sdk::spatial::Location;
 
+mod storage;
+use crate::storage::{atomic_write, confined_read_path, confined_write_path};
+
 pub const PLUGIN_NAME: &str = "sunrise-npcs";
 pub const NPC_PREFIX: &str = "[NPC]";
 pub const ADMIN_PERMISSION: &str = "sunrise.npcs.admin";
+pub const USE_PERMISSION: &str = "sunrise.npcs.use";
+pub const CONFIG_PATH: &str = "npcs.toml";
+pub const STATE_FILE: &str = "npcs-state.json";
+const STATE_VERSION: u32 = 1;
+const NPC_PDC_KEY: NamespacedKey = NamespacedKey::from_static("sunrise", "npc_id");
+pub const DEFAULT_CLICK_COOLDOWN_MS: u64 = 1_000;
 pub const MAX_NPCS: usize = 256;
 pub const MAX_DIALOGUE_LINES: usize = 20;
 pub const MAX_COMMANDS: usize = 10;
@@ -28,6 +43,83 @@ pub const MAX_LINE_LEN: usize = 128;
 pub const MAX_DIALOGUE_BYTES: usize = 2048;
 pub const MAX_TEXTURE_LEN: usize = 256;
 pub const MAX_COORD: f64 = 30_000_000.0;
+
+fn current_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct NpcConfig {
+    pub allowed_commands: Vec<String>,
+    pub click_cooldown_ms: u64,
+    pub skin_sync_on_join: bool,
+}
+
+impl Default for NpcConfig {
+    fn default() -> Self {
+        Self {
+            allowed_commands: vec![
+                "say".to_owned(),
+                "me".to_owned(),
+                "msg".to_owned(),
+                "tell".to_owned(),
+                "spawn".to_owned(),
+                "warp".to_owned(),
+                "menu".to_owned(),
+                "help".to_owned(),
+            ],
+            click_cooldown_ms: DEFAULT_CLICK_COOLDOWN_MS,
+            skin_sync_on_join: true,
+        }
+    }
+}
+
+impl NpcConfig {
+    #[must_use]
+    pub fn normalized(mut self) -> Self {
+        let defaults = NpcConfig::default();
+        self.allowed_commands = self
+            .allowed_commands
+            .into_iter()
+            .map(|command| command.trim().to_ascii_lowercase())
+            .filter(|command| {
+                !command.is_empty()
+                    && command.len() <= 32
+                    && command
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+            })
+            .take(64)
+            .collect();
+        if self.allowed_commands.is_empty() {
+            self.allowed_commands = defaults.allowed_commands;
+        }
+        self.allowed_commands.sort();
+        self.allowed_commands.dedup();
+        self.click_cooldown_ms = self.click_cooldown_ms.clamp(0, 300_000);
+        self
+    }
+}
+
+pub fn load_config(store: &dyn ConfigStore) -> SdkResult<NpcConfig> {
+    match store.load_raw(CONFIG_PATH)? {
+        Some(raw) => toml::from_str::<NpcConfig>(&raw)
+            .map(NpcConfig::normalized)
+            .map_err(|err| SdkError::ConfigError(format!("invalid {CONFIG_PATH}: {err}"))),
+        None => Ok(NpcConfig::default().normalized()),
+    }
+}
+
+pub fn save_config(store: &dyn ConfigStore, config: &NpcConfig) -> SdkResult<()> {
+    let normalized = config.clone().normalized();
+    let raw = toml::to_string(&normalized)
+        .map_err(|err| SdkError::ConfigError(format!("failed to render {CONFIG_PATH}: {err}")))?;
+    store.save_raw(CONFIG_PATH, &raw)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -123,6 +215,7 @@ pub enum NpcError {
     NotFound,
     TooManyNpcs,
     TooManyCommands,
+    CooldownActive,
 }
 
 impl fmt::Display for NpcError {
@@ -150,6 +243,7 @@ impl fmt::Display for NpcError {
             Self::NotFound => f.write_str("NPC was not found"),
             Self::TooManyNpcs => f.write_str("NPC limit reached"),
             Self::TooManyCommands => f.write_str("click-command limit reached"),
+            Self::CooldownActive => f.write_str("NPC click is on cooldown"),
         }
     }
 }
@@ -254,6 +348,46 @@ pub struct InteractionOutcome {
     pub interaction_count: u64,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct ClickOutcome {
+    pub npc_id: String,
+    pub dialogue: Vec<String>,
+    pub commands: Vec<String>,
+    pub blocked_commands: Vec<String>,
+    pub interaction_count: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct PersistedNpc {
+    id: String,
+    entity_type: String,
+    display_name: String,
+    world: String,
+    x: f64,
+    y: f64,
+    z: f64,
+    yaw: f32,
+    pitch: f32,
+    skin: Option<SkinMeta>,
+    pose: Pose,
+    dialogue: Vec<String>,
+    commands: Vec<String>,
+    visible: bool,
+    interactions: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct StoredState {
+    #[serde(default)]
+    version: u32,
+    #[serde(default)]
+    npcs: Vec<PersistedNpc>,
+    #[serde(default)]
+    total_created: u64,
+    #[serde(default)]
+    total_removed: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct NpcPanelSnapshot {
     pub plugin: String,
@@ -333,6 +467,8 @@ impl NpcRecord {
 struct NpcState {
     npcs: BTreeMap<String, NpcRecord>,
     handles: BTreeMap<String, CustomEntityHandle>,
+    config: NpcConfig,
+    click_cooldowns: BTreeMap<(String, PlayerId), u64>,
     total_created: u64,
     total_removed: u64,
     revision: u64,
@@ -340,6 +476,9 @@ struct NpcState {
 
 pub struct NpcService {
     state: Mutex<NpcState>,
+    data_dir: Mutex<Option<PathBuf>>,
+    write_lock: Arc<Mutex<()>>,
+    last_written_revision: Arc<Mutex<u64>>,
 }
 
 impl NpcService {
@@ -349,15 +488,212 @@ impl NpcService {
             state: Mutex::new(NpcState {
                 npcs: BTreeMap::new(),
                 handles: BTreeMap::new(),
+                config: NpcConfig::default().normalized(),
+                click_cooldowns: BTreeMap::new(),
                 total_created: 0,
                 total_removed: 0,
                 revision: 0,
             }),
+            data_dir: Mutex::new(None),
+            write_lock: Arc::new(Mutex::new(())),
+            last_written_revision: Arc::new(Mutex::new(0)),
         }
     }
 
     fn lock(&self) -> MutexGuard<'_, NpcState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    #[must_use]
+    pub fn config(&self) -> NpcConfig {
+        self.lock().config.clone()
+    }
+
+    pub fn replace_config(&self, config: NpcConfig) {
+        self.lock().config = config.normalized();
+    }
+
+    pub fn reload_config(&self, store: &dyn ConfigStore) -> SdkResult<NpcConfig> {
+        let config = load_config(store)?;
+        self.replace_config(config.clone());
+        Ok(config)
+    }
+
+    pub fn persist_config(&self, store: &dyn ConfigStore) -> SdkResult<()> {
+        save_config(store, &self.config())
+    }
+
+    pub fn set_data_dir(&self, dir: PathBuf) {
+        *self.data_dir.lock().unwrap_or_else(PoisonError::into_inner) = Some(dir);
+    }
+
+    fn state_snapshot(&self) -> Option<(PathBuf, u64, StoredState)> {
+        let dir = self
+            .data_dir
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()?;
+        let state = self.lock();
+        let stored = StoredState {
+            version: STATE_VERSION,
+            npcs: state
+                .npcs
+                .values()
+                .map(|npc| PersistedNpc {
+                    id: npc.id.clone(),
+                    entity_type: npc.entity_type.clone(),
+                    display_name: npc.display_name.clone(),
+                    world: npc.world.clone(),
+                    x: npc.x(),
+                    y: npc.y(),
+                    z: npc.z(),
+                    yaw: npc.yaw(),
+                    pitch: npc.pitch(),
+                    skin: npc.skin.clone(),
+                    pose: npc.pose,
+                    dialogue: npc.dialogue.clone(),
+                    commands: npc.commands.clone(),
+                    visible: npc.visible,
+                    interactions: npc.interactions,
+                })
+                .collect(),
+            total_created: state.total_created,
+            total_removed: state.total_removed,
+        };
+        Some((dir, state.revision, stored))
+    }
+
+    pub fn load_state(&self) -> Result<bool, String> {
+        let Some(dir) = self
+            .data_dir
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+        else {
+            return Ok(false);
+        };
+        let path = confined_read_path(&dir, Path::new(STATE_FILE)).map_err(|e| e.to_string())?;
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(err) => return Err(err.to_string()),
+        };
+        let stored: StoredState =
+            serde_json::from_slice(&bytes).map_err(|err| format!("invalid state: {err}"))?;
+        if stored.version != STATE_VERSION {
+            return Err(format!(
+                "unsupported {STATE_FILE} version {} (expected {STATE_VERSION})",
+                stored.version
+            ));
+        }
+        if stored.npcs.len() > MAX_NPCS {
+            return Err("persisted NPC limit exceeded".to_owned());
+        }
+        let mut npcs = BTreeMap::new();
+        for entry in stored.npcs {
+            if !valid_id(&entry.id)
+                || !valid_entity_type(&entry.entity_type)
+                || !valid_display_name(&entry.display_name)
+                || !valid_world(&entry.world)
+                || !valid_coords(entry.x, entry.y, entry.z)
+                || !valid_rotation(entry.yaw, entry.pitch)
+                || !valid_dialogue(&entry.dialogue)
+            {
+                return Err("invalid persisted NPC".to_owned());
+            }
+            if entry.commands.len() > MAX_COMMANDS
+                || entry.commands.iter().any(|command| !valid_command(command))
+            {
+                return Err("invalid persisted NPC commands".to_owned());
+            }
+            if let Some(skin) = &entry.skin
+                && !valid_texture(&skin.texture)
+            {
+                return Err("invalid persisted NPC skin".to_owned());
+            }
+            let id = entry.id.trim().to_owned();
+            if npcs.contains_key(&id) {
+                return Err("duplicate persisted NPC".to_owned());
+            }
+            npcs.insert(
+                id.clone(),
+                NpcRecord {
+                    id,
+                    entity_type: entry.entity_type.trim().to_ascii_lowercase(),
+                    display_name: entry.display_name.trim().to_owned(),
+                    world: entry.world.trim().to_owned(),
+                    x: entry.x.to_bits(),
+                    y: entry.y.to_bits(),
+                    z: entry.z.to_bits(),
+                    yaw: entry.yaw.to_bits(),
+                    pitch: entry.pitch.to_bits(),
+                    skin: entry.skin,
+                    pose: entry.pose,
+                    dialogue: entry
+                        .dialogue
+                        .into_iter()
+                        .map(|line| line.trim().to_owned())
+                        .collect(),
+                    commands: entry.commands,
+                    visible: entry.visible,
+                    interactions: entry.interactions,
+                },
+            );
+        }
+        let mut state = self.lock();
+        state.npcs = npcs;
+        state.handles.clear();
+        state.click_cooldowns.clear();
+        state.total_created = stored.total_created;
+        state.total_removed = stored.total_removed;
+        state.revision = state.revision.saturating_add(1);
+        Ok(true)
+    }
+
+    pub fn persist_state(&self) -> Result<(), String> {
+        let Some((dir, revision, stored)) = self.state_snapshot() else {
+            return Ok(());
+        };
+        let _guard = self
+            .write_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut last = self
+            .last_written_revision
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if revision < *last {
+            return Ok(());
+        }
+        let bytes = serde_json::to_vec(&stored).map_err(|err| err.to_string())?;
+        let path = confined_write_path(&dir, Path::new(STATE_FILE)).map_err(|e| e.to_string())?;
+        atomic_write(&path, &bytes).map_err(|e| e.to_string())?;
+        *last = revision;
+        Ok(())
+    }
+
+    pub fn persist_state_async(&self) {
+        let Some((dir, revision, stored)) = self.state_snapshot() else {
+            return;
+        };
+        let write_lock = Arc::clone(&self.write_lock);
+        let last_written = Arc::clone(&self.last_written_revision);
+        std::thread::spawn(move || {
+            let _guard = write_lock.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut last = last_written.lock().unwrap_or_else(PoisonError::into_inner);
+            if revision < *last {
+                return;
+            }
+            let Ok(bytes) = serde_json::to_vec(&stored) else {
+                return;
+            };
+            let Ok(path) = confined_write_path(&dir, Path::new(STATE_FILE)) else {
+                return;
+            };
+            if atomic_write(&path, &bytes).is_ok() {
+                *last = revision;
+            }
+        });
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -420,6 +756,8 @@ impl NpcService {
         state.npcs.insert(id, record);
         state.total_created = state.total_created.saturating_add(1);
         state.revision = state.revision.saturating_add(1);
+        drop(state);
+        self.persist_state_async();
         Ok(view)
     }
 
@@ -427,9 +765,14 @@ impl NpcService {
         let mut state = self.lock();
         let removed = state.npcs.remove(id).is_some();
         state.handles.remove(id);
+        state.click_cooldowns.retain(|(npc_id, _), _| npc_id != id);
         if removed {
             state.total_removed = state.total_removed.saturating_add(1);
             state.revision = state.revision.saturating_add(1);
+        }
+        drop(state);
+        if removed {
+            self.persist_state_async();
         }
         removed
     }
@@ -458,6 +801,8 @@ impl NpcService {
         });
         let view = record.view();
         state.revision = state.revision.saturating_add(1);
+        drop(state);
+        self.persist_state_async();
         Ok(view)
     }
 
@@ -469,6 +814,8 @@ impl NpcService {
         record.skin = None;
         let view = record.view();
         state.revision = state.revision.saturating_add(1);
+        drop(state);
+        self.persist_state_async();
         Ok(view)
     }
 
@@ -480,6 +827,8 @@ impl NpcService {
         record.pose = pose;
         let view = record.view();
         state.revision = state.revision.saturating_add(1);
+        drop(state);
+        self.persist_state_async();
         Ok(view)
     }
 
@@ -497,6 +846,8 @@ impl NpcService {
             .collect();
         let view = record.view();
         state.revision = state.revision.saturating_add(1);
+        drop(state);
+        self.persist_state_async();
         Ok(view)
     }
 
@@ -518,6 +869,8 @@ impl NpcService {
         record.commands.push(cleaned);
         let view = record.view();
         state.revision = state.revision.saturating_add(1);
+        drop(state);
+        self.persist_state_async();
         Ok(view)
     }
 
@@ -529,6 +882,8 @@ impl NpcService {
         record.commands.clear();
         let view = record.view();
         state.revision = state.revision.saturating_add(1);
+        drop(state);
+        self.persist_state_async();
         Ok(view)
     }
 
@@ -556,6 +911,8 @@ impl NpcService {
         record.z = z.to_bits();
         let view = record.view();
         state.revision = state.revision.saturating_add(1);
+        drop(state);
+        self.persist_state_async();
         Ok(view)
     }
 
@@ -567,6 +924,8 @@ impl NpcService {
         record.visible = visible;
         let view = record.view();
         state.revision = state.revision.saturating_add(1);
+        drop(state);
+        self.persist_state_async();
         Ok(view)
     }
 
@@ -604,7 +963,86 @@ impl NpcService {
             interaction_count: record.interactions,
         };
         state.revision = state.revision.saturating_add(1);
+        drop(state);
+        self.persist_state_async();
         Ok(outcome)
+    }
+
+    /// Handles an NPC click: substitutes the sanitized player token, filters commands by
+    /// the configured allowlist, enforces per-player cooldowns and records the interaction.
+    pub fn click_npc(
+        &self,
+        id: &str,
+        player: PlayerId,
+        player_name: &str,
+        now_ms: u64,
+    ) -> Result<ClickOutcome, NpcError> {
+        let raw_name = player_name.trim();
+        let display_name = if raw_name.is_empty() {
+            "Player"
+        } else {
+            raw_name
+        };
+        let token: String = raw_name
+            .chars()
+            .filter(|ch| ch.is_ascii_alphanumeric() || *ch == '_')
+            .take(16)
+            .collect();
+        let token = if token.is_empty() {
+            "Player".to_owned()
+        } else {
+            token
+        };
+        let mut state = self.lock();
+        let config = state.config.clone();
+        let Some(record) = state.npcs.get(id) else {
+            return Err(NpcError::NotFound);
+        };
+        let cooldown_until = state
+            .click_cooldowns
+            .get(&(id.to_owned(), player))
+            .map(|last| last.saturating_add(config.click_cooldown_ms));
+        if cooldown_until.is_some_and(|until| now_ms < until) {
+            return Err(NpcError::CooldownActive);
+        }
+        let dialogue: Vec<String> = record
+            .dialogue
+            .iter()
+            .map(|line| line.replace("{player}", display_name))
+            .collect();
+        let mut commands = Vec::new();
+        let mut blocked_commands = Vec::new();
+        for raw_command in &record.commands {
+            let command = raw_command.replace("{player}", &token);
+            let root = command
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if config.allowed_commands.binary_search(&root).is_ok() {
+                commands.push(command);
+            } else {
+                blocked_commands.push(command);
+            }
+        }
+        let Some(record) = state.npcs.get_mut(id) else {
+            return Err(NpcError::NotFound);
+        };
+        record.interactions = record.interactions.saturating_add(1);
+        let interaction_count = record.interactions;
+        state
+            .click_cooldowns
+            .insert((id.to_owned(), player), now_ms);
+        state.revision = state.revision.saturating_add(1);
+        drop(state);
+        self.persist_state_async();
+        Ok(ClickOutcome {
+            npc_id: id.to_owned(),
+            dialogue,
+            commands,
+            blocked_commands,
+            interaction_count,
+        })
     }
 
     #[must_use]
@@ -797,10 +1235,10 @@ fn build_nbt(view: &NpcView) -> NbtCompound {
     nbt
 }
 
-fn sync_host(
+fn sync_with_host(
     service: &NpcService,
+    host: &mut dyn CustomEntityHost,
     owner: &CustomEntityOwner,
-    server: &mut dyn ServerContext,
     id: &str,
 ) -> Result<(), String> {
     let Some(view) = service.get_npc(id) else {
@@ -809,11 +1247,8 @@ fn sync_host(
     let world = WorldId::new(view.world.clone()).map_err(|err| err.to_string())?;
     let nbt = build_nbt(&view);
     let location = Location::at(world.clone(), view.x, view.y, view.z);
-    let Some(host) = server.custom_entity_host() else {
-        return Ok(());
-    };
-    if let Some(handle) = service.take_handle(id) {
-        let _ = host.remove_nbt_entity(owner, handle);
+    if let Some(existing) = service.take_handle(id) {
+        let _ = host.remove_nbt_entity(owner, existing);
     }
     if !view.visible {
         return Ok(());
@@ -825,6 +1260,110 @@ fn sync_host(
     Ok(())
 }
 
+fn sync_host(
+    service: &NpcService,
+    owner: &CustomEntityOwner,
+    server: &mut dyn ServerContext,
+    id: &str,
+) -> Result<(), String> {
+    let Some(host) = server.custom_entity_host() else {
+        return Ok(());
+    };
+    sync_with_host(service, host, owner, id)
+}
+
+fn sync_all(
+    service: &NpcService,
+    owner: &CustomEntityOwner,
+    server: &mut dyn ServerContext,
+) -> usize {
+    let ids: Vec<String> = service
+        .list_npcs()
+        .into_iter()
+        .filter(|npc| npc.visible)
+        .map(|npc| npc.id)
+        .collect();
+    let mut synced = 0usize;
+    for id in ids {
+        if sync_host(service, owner, server, &id).is_ok() {
+            synced = synced.saturating_add(1);
+        }
+    }
+    synced
+}
+
+fn register_events(
+    ctx: &mut PluginContext<'_>,
+    service: Arc<NpcService>,
+    owner: CustomEntityOwner,
+) {
+    let click_service = Arc::clone(&service);
+    ctx.subscribe::<PlayerInteractEntityEvent>(EventPriority::Normal, move |event, server| {
+        if event.cancelled {
+            return;
+        }
+        let mut player_info: Option<(String, WorldId)> = None;
+        let _ = server.with_player(event.player, &mut |player| {
+            let location = player.location();
+            player_info = Some((player.name().to_owned(), location.world));
+        });
+        let Some((player_name, world)) = player_info else {
+            return;
+        };
+        let mut npc_id: Option<String> = None;
+        let entity = event.entity;
+        let _ = server.with_world(&world, &mut |level| {
+            let _ = level.with_entity(entity, &mut |entity| {
+                npc_id = entity.pdc().get_string(&NPC_PDC_KEY).map(str::to_owned);
+            });
+        });
+        let Some(npc_id) = npc_id else {
+            return;
+        };
+        if !server
+            .permissions()
+            .has_permission(event.player, USE_PERMISSION)
+        {
+            let message = Component::text(format!(
+                "[NPC] You do not have permission to interact with NPCs ({USE_PERMISSION})."
+            ));
+            let _ = server.with_player(event.player, &mut |player| {
+                player.send_component(&message);
+            });
+            return;
+        }
+        let result = click_service.click_npc(&npc_id, event.player, &player_name, current_millis());
+        let outcome = match result {
+            Ok(outcome) => outcome,
+            Err(NpcError::CooldownActive) => {
+                let message = Component::text("[NPC] Please wait before clicking again.");
+                let _ = server.with_player(event.player, &mut |player| {
+                    player.send_component(&message);
+                });
+                return;
+            }
+            Err(_) => return,
+        };
+        let dialogue = outcome.dialogue.join(" ");
+        let commands = outcome.commands;
+        let _ = server.with_player(event.player, &mut |player| {
+            for command in &commands {
+                let _ = player.perform_command(command);
+            }
+            if !dialogue.is_empty() {
+                player.send_component(&Component::text(dialogue.clone()));
+            }
+        });
+    });
+    let join_service = Arc::clone(&service);
+    let join_owner = owner;
+    ctx.subscribe::<PlayerJoinEvent>(EventPriority::Normal, move |_event, server| {
+        if join_service.config().skin_sync_on_join {
+            let _ = sync_all(&join_service, &join_owner, server);
+        }
+    });
+}
+
 fn handle_npc_command(
     service: &NpcService,
     owner: &CustomEntityOwner,
@@ -834,7 +1373,7 @@ fn handle_npc_command(
 ) -> CommandResult {
     let Some(sub) = ctx.args.first().map(String::as_str) else {
         let usage = format!(
-            "{NPC_PREFIX} Usage: /npc <create|remove|list|info|skin|pose|dialogue|command|clearcommands|move|show|hide|interact>"
+            "{NPC_PREFIX} Usage: /npc <create|remove|list|info|skin|pose|dialogue|command|clearcommands|move|show|hide|interact|reload>"
         );
         sink.send_message(&usage);
         return CommandResult::Usage(usage);
@@ -1209,6 +1748,26 @@ fn handle_npc_command(
                 }
             }
         }
+        "reload" => {
+            let store = ScopedConfigStore::new(server.config(), PLUGIN_NAME);
+            match service.reload_config(&store) {
+                Ok(config) => {
+                    let message = format!(
+                        "{NPC_PREFIX} Reloaded {CONFIG_PATH} (allowed={}, cooldown_ms={}, skin_sync_on_join={})",
+                        config.allowed_commands.join(","),
+                        config.click_cooldown_ms,
+                        config.skin_sync_on_join
+                    );
+                    sink.send_message(&message);
+                    CommandResult::Ok(Some(message))
+                }
+                Err(err) => {
+                    let message = format!("{NPC_PREFIX} Reload failed: {err}");
+                    sink.send_message(&message);
+                    CommandResult::Error(message)
+                }
+            }
+        }
         other => {
             let message = format!("{NPC_PREFIX} Unknown subcommand '{other}'.");
             sink.send_message(&message);
@@ -1223,15 +1782,44 @@ impl Plugin for SunriseNpcsPlugin {
     }
 
     fn on_enable(&mut self, ctx: &mut PluginContext<'_>) -> SdkResult<()> {
+        let config_result = {
+            let store = ctx.config();
+            let loaded = load_config(&store);
+            if !store.exists(CONFIG_PATH) {
+                let config = NpcConfig::default().normalized();
+                save_config(&store, &config)?;
+                Ok(config)
+            } else {
+                loaded
+            }
+        };
+        let config = match config_result {
+            Ok(config) => config,
+            Err(err) => {
+                ctx.logger().warn(
+                    PLUGIN_NAME,
+                    &format!("failed to load config, using defaults: {err}"),
+                );
+                NpcConfig::default().normalized()
+            }
+        };
+        self.service.replace_config(config);
+        self.service.set_data_dir(ctx.data_dir());
+        if let Err(err) = self.service.load_state() {
+            ctx.logger()
+                .warn(PLUGIN_NAME, &format!("failed to load state: {err}"));
+        }
         let service = Arc::clone(&self.service);
         let owner = ctx.custom_entity_owner();
+        let event_owner = owner.clone();
         ctx.register_command(
             CommandSpec::new("npc")
                 .alias("npcs")
                 .permission(ADMIN_PERMISSION)
                 .description("Create and manage interactive NPCs")
-                .usage("/npc <create|remove|list|info|skin|pose|dialogue|command|clearcommands|move|show|hide|interact>")
+                .usage("/npc <create|remove|list|info|skin|pose|dialogue|command|clearcommands|move|show|hide|interact|reload>")
                 .subcommand(CommandSpec::new("list"))
+                .subcommand(CommandSpec::new("reload"))
                 .subcommand(
                     CommandSpec::new("create")
                         .arg(ArgSpec::required("id"))
@@ -1289,6 +1877,7 @@ impl Plugin for SunriseNpcsPlugin {
                 handle_npc_command(&service, &owner, command_ctx, server, sink)
             }),
         )?;
+        register_events(ctx, Arc::clone(&self.service), event_owner);
         ctx.register_service(Arc::clone(&self.service))?;
         ctx.logger().info(PLUGIN_NAME, "enabled");
         Ok(())
@@ -1304,12 +1893,25 @@ impl Plugin for SunriseNpcsPlugin {
                 let _ = host.remove_nbt_entity(&owner, handle);
             }
         }
+        let persist_result = {
+            let store = ctx.config();
+            self.service.persist_config(&store)
+        };
+        if let Err(err) = persist_result {
+            ctx.logger()
+                .warn(PLUGIN_NAME, &format!("failed to persist config: {err}"));
+        }
+        if let Err(err) = self.service.persist_state() {
+            ctx.logger()
+                .warn(PLUGIN_NAME, &format!("failed to persist state: {err}"));
+        }
         ctx.logger().info(PLUGIN_NAME, "disabled");
         Ok(())
     }
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
 
@@ -1476,13 +2078,202 @@ mod tests {
         assert_eq!(service.panel_snapshot().total_removed, 1);
     }
 
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "sunrise-npcs-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn crash_restart_restores_npcs_skin_pose_and_commands() {
+        let dir = temp_dir("restart");
+        let service = NpcService::new();
+        service.set_data_dir(dir.clone());
+        ok(service.create_npc(
+            "guide", "villager", "Guide", "world", 1.0, 64.0, -2.0, 90.0, 5.0,
+        ));
+        ok(service.set_skin("guide", "textures/entity/guide", SkinModel::Slim));
+        ok(service.set_pose("guide", Pose::Sitting));
+        ok(service.add_command("guide", "/say welcome {player}"));
+        service.persist_state().expect("persist");
+
+        let restarted = NpcService::new();
+        restarted.set_data_dir(dir.clone());
+        assert!(ok(restarted.load_state()));
+        let view = ok(restarted.get_npc("guide").ok_or("missing npc"));
+        assert_eq!(view.pose, Pose::Sitting);
+        assert_eq!(
+            view.skin.as_ref().map(|skin| skin.model),
+            Some(SkinModel::Slim)
+        );
+        assert_eq!(view.commands, vec!["say welcome {player}".to_owned()]);
+        assert_eq!(restarted.panel_snapshot().total_created, 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn click_allowlist_cooldown_and_token_sanitization() {
+        let service = NpcService::new();
+        service.replace_config(NpcConfig {
+            allowed_commands: vec!["say".to_owned()],
+            click_cooldown_ms: 1_000,
+            ..NpcConfig::default()
+        });
+        ok(service.create_npc(
+            "guide", "villager", "Guide", "world", 0.0, 64.0, 0.0, 0.0, 0.0,
+        ));
+        ok(service.set_dialogue("guide", vec!["Hi {player}".to_owned()]));
+        ok(service.add_command("guide", "say hi {player}"));
+        ok(service.add_command("guide", "op {player}"));
+        let outcome = ok(service.click_npc("guide", player(1), "Steve; kill", 1_000));
+        assert_eq!(outcome.dialogue[0], "Hi Steve; kill");
+        assert_eq!(outcome.commands, vec!["say hi Stevekill".to_owned()]);
+        assert_eq!(outcome.blocked_commands, vec!["op Stevekill".to_owned()]);
+        assert_eq!(outcome.interaction_count, 1);
+        assert_eq!(
+            service.click_npc("guide", player(1), "Steve", 1_500),
+            Err(NpcError::CooldownActive)
+        );
+        ok(service.click_npc("guide", player(1), "Steve", 2_000));
+    }
+
+    #[test]
+    fn skin_sync_updates_host_nbt() {
+        use sunrise_plugin_sdk::custom_entity::CustomEntityEngine;
+
+        let mut host = LiveServerHost::new();
+        let owner = host.plugin_context(PLUGIN_NAME).custom_entity_owner();
+        let service = NpcService::new();
+        ok(service.create_npc(
+            "guide", "villager", "Guide", "world", 0.0, 64.0, 0.0, 0.0, 0.0,
+        ));
+        ok(service.set_skin("guide", "textures/entity/guide", SkinModel::Slim));
+        let mut engine = CustomEntityEngine::new();
+        sync_with_host(&service, &mut engine, &owner, "guide").expect("spawn");
+        let handle = ok(service.handle("guide").ok_or("missing handle"));
+        let nbt = ok(engine.entity_nbt(handle).ok_or("missing nbt"));
+        assert_eq!(
+            nbt.get_string("skin_texture"),
+            Some("textures/entity/guide")
+        );
+        assert_eq!(nbt.get_string("skin_model"), Some("slim"));
+        assert_eq!(engine.custom_entity_count(&owner), 1);
+    }
+
+    #[test]
+    fn click_event_enforces_permission_and_executes_allowlisted_command() {
+        use sunrise_plugin_sdk::entity::EquipmentSlot;
+        use sunrise_plugin_sdk::event::dispatch_event;
+        use sunrise_plugin_sdk::pdc::PdcValue;
+        use sunrise_plugin_sdk::permission::DenyAll;
+        use sunrise_plugin_sdk::player::MockPlayer;
+        use sunrise_plugin_sdk::world::{MockWorld, World};
+
+        let dir = temp_dir("click_event");
+        let mut host = LiveServerHost::new();
+        host.server_mut().set_data_dir(dir.clone());
+        let plugin = SunriseNpcsPlugin::new();
+        let service = plugin.service();
+        let mut manager = PluginManager::new();
+        assert!(manager.register(Box::new(plugin)).is_ok());
+        assert!(manager.enable_plugin(PLUGIN_NAME, &mut host).is_ok());
+        ok(service.create_npc(
+            "guide", "villager", "Guide", "world", 0.0, 64.0, 0.0, 0.0, 0.0,
+        ));
+        ok(service.add_command("guide", "say hello {player}"));
+        let world = ok(WorldId::new("world"));
+        let mut mock_world = MockWorld::new(world.clone());
+        let entity = ok(World::spawn_entity(
+            &mut mock_world,
+            ok(NamespacedKey::minecraft("armor_stand")),
+            Location::at(world.clone(), 0.0, 64.0, 0.0),
+        ));
+        let _ = mock_world.with_entity(entity, &mut |entity| {
+            entity
+                .pdc_mut()
+                .set(NPC_PDC_KEY.clone(), PdcValue::String("guide".to_owned()));
+        });
+        host.server_mut().add_world(mock_world);
+        let steve = player(1);
+        let alex = player(2);
+        host.server_mut().add_player(MockPlayer::new(
+            steve,
+            "Steve",
+            Location::at(world.clone(), 1.0, 64.0, 0.0),
+        ));
+        host.server_mut().add_player(MockPlayer::new(
+            alex,
+            "Alex",
+            Location::at(world.clone(), 1.0, 64.0, 0.0),
+        ));
+        let mut event = PlayerInteractEntityEvent {
+            player: steve,
+            entity,
+            hand: EquipmentSlot::Hand,
+            cancelled: false,
+        };
+        ok(dispatch_event(&mut host, &mut event));
+        let steve_view = ok(host.server().mock_player(steve).ok_or("missing player"));
+        assert_eq!(
+            steve_view.performed_commands(),
+            ["say hello Steve".to_owned()].as_slice()
+        );
+
+        host.server_mut().set_permission_provider(Box::new(DenyAll));
+        let mut denied = PlayerInteractEntityEvent {
+            player: alex,
+            entity,
+            hand: EquipmentSlot::Hand,
+            cancelled: false,
+        };
+        ok(dispatch_event(&mut host, &mut denied));
+        let alex_view = ok(host.server().mock_player(alex).ok_or("missing player"));
+        assert!(alex_view.performed_commands().is_empty());
+        assert!(
+            alex_view
+                .sent_components()
+                .iter()
+                .any(|c| c.to_plain_text().contains("permission"))
+        );
+        assert!(manager.disable_plugin(PLUGIN_NAME, &mut host).is_ok());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn config_round_trip_is_normalized() {
+        use sunrise_plugin_sdk::config::MemoryConfigStore;
+
+        let store = MemoryConfigStore::new();
+        let config = NpcConfig {
+            allowed_commands: vec![" SAY ".to_owned(), "bad command!".to_owned()],
+            click_cooldown_ms: u64::MAX,
+            skin_sync_on_join: false,
+        };
+        let normalized = config.clone().normalized();
+        assert_eq!(normalized.allowed_commands, vec!["say".to_owned()]);
+        assert_eq!(normalized.click_cooldown_ms, 300_000);
+        ok(save_config(&store, &config));
+        assert_eq!(ok(load_config(&store)), normalized);
+    }
+
     #[test]
     fn lifecycle() {
+        let dir = temp_dir("lifecycle");
         let mut host = LiveServerHost::new();
+        host.server_mut().set_data_dir(dir.clone());
         let mut manager = PluginManager::new();
         assert!(manager.register(Box::new(SunriseNpcsPlugin::new())).is_ok());
         assert!(manager.enable_plugin(PLUGIN_NAME, &mut host).is_ok());
         assert_eq!(manager.state(PLUGIN_NAME), Some(&PluginState::Enabled));
         assert!(manager.disable_plugin(PLUGIN_NAME, &mut host).is_ok());
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

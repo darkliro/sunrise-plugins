@@ -1,23 +1,43 @@
 #![forbid(unsafe_code)]
 //! `sunrise-webmap`: per-world tile index, markers, player pins and panel export.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread::JoinHandle;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use sunrise_plugin_sdk::admin_panel::{PanelDescriptor, PanelWidget};
 use sunrise_plugin_sdk::brigadier::ArgumentType;
 use sunrise_plugin_sdk::command::{ArgSpec, CommandContext, CommandSpec};
 use sunrise_plugin_sdk::component::Component;
-use sunrise_plugin_sdk::error::SdkResult;
-use sunrise_plugin_sdk::identity::PlayerId;
+use sunrise_plugin_sdk::config::{ConfigStore, ScopedConfigStore};
+use sunrise_plugin_sdk::error::{SdkError, SdkResult};
+use sunrise_plugin_sdk::event::EventPriority;
+use sunrise_plugin_sdk::events::block::{BlockBreakEvent, BlockPlaceEvent};
+use sunrise_plugin_sdk::events::player::{PlayerJoinEvent, PlayerMoveEvent, PlayerQuitEvent};
+use sunrise_plugin_sdk::identity::{PlayerId, WorldId};
 use sunrise_plugin_sdk::plugin::{ApiVersion, CommandResult, PluginMeta};
 use sunrise_plugin_sdk::prelude::{Plugin, PluginContext, ServerContext};
+use sunrise_plugin_sdk::spatial::BlockPos;
+use sunrise_plugin_sdk::world::BlockState;
+
+mod storage;
+use crate::storage::{atomic_write, confined_read_path, confined_write_path};
 
 pub const PLUGIN_NAME: &str = "sunrise-webmap";
 pub const WEBMAP_PREFIX: &str = "[Webmap]";
 pub const ADMIN_PERMISSION: &str = "sunrise.webmap.admin";
+pub const EXPORT_PERMISSION: &str = "sunrise.webmap.export";
+pub const CONFIG_PATH: &str = "webmap.toml";
+pub const STATE_FILE: &str = "webmap-state.json";
+const STATE_VERSION: u32 = 1;
+pub const DEFAULT_TILE_RESOLUTION: usize = 32;
+pub const MAX_TILE_RESOLUTION: usize = 64;
+pub const MAX_TILE_BYTES_LIMIT: usize = 4 * 1024 * 1024;
+pub const MAX_TILE_COORD: i32 = 1_000_000;
 pub const TILE_CHUNKS: i32 = 16;
 pub const CHUNK_BLOCKS: i32 = 16;
 pub const TILE_BLOCKS: i32 = TILE_CHUNKS * CHUNK_BLOCKS;
@@ -31,6 +51,59 @@ pub const MAX_DIMENSION_LEN: usize = 64;
 pub const MAX_PLAYER_NAME: usize = 32;
 pub const MAX_PLAYERS: usize = 4_096;
 pub const MAX_COORD: f64 = 30_000_000.0;
+
+fn current_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WebmapConfig {
+    pub export_enabled: bool,
+    pub tile_resolution: usize,
+    pub max_tile_bytes: usize,
+    pub max_exports_per_minute: usize,
+}
+
+impl Default for WebmapConfig {
+    fn default() -> Self {
+        Self {
+            export_enabled: true,
+            tile_resolution: DEFAULT_TILE_RESOLUTION,
+            max_tile_bytes: 262_144,
+            max_exports_per_minute: 12,
+        }
+    }
+}
+
+impl WebmapConfig {
+    #[must_use]
+    pub fn normalized(mut self) -> Self {
+        self.tile_resolution = self.tile_resolution.clamp(8, MAX_TILE_RESOLUTION);
+        self.max_tile_bytes = self.max_tile_bytes.clamp(1_024, MAX_TILE_BYTES_LIMIT);
+        self.max_exports_per_minute = self.max_exports_per_minute.clamp(1, 120);
+        self
+    }
+}
+
+pub fn load_config(store: &dyn ConfigStore) -> SdkResult<WebmapConfig> {
+    match store.load_raw(CONFIG_PATH)? {
+        Some(raw) => toml::from_str::<WebmapConfig>(&raw)
+            .map(WebmapConfig::normalized)
+            .map_err(|err| SdkError::ConfigError(format!("invalid {CONFIG_PATH}: {err}"))),
+        None => Ok(WebmapConfig::default().normalized()),
+    }
+}
+
+pub fn save_config(store: &dyn ConfigStore, config: &WebmapConfig) -> SdkResult<()> {
+    let normalized = config.clone().normalized();
+    let raw = toml::to_string(&normalized)
+        .map_err(|err| SdkError::ConfigError(format!("failed to render {CONFIG_PATH}: {err}")))?;
+    store.save_raw(CONFIG_PATH, &raw)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WebmapError {
@@ -49,6 +122,11 @@ pub enum WebmapError {
     PlayerLimitReached,
     AlreadyExists,
     NotFound,
+    ExportDisabled,
+    RateLimited,
+    TileTooLarge,
+    InvalidTileCoord,
+    ExportFailed,
 }
 
 impl fmt::Display for WebmapError {
@@ -69,6 +147,11 @@ impl fmt::Display for WebmapError {
             Self::PlayerLimitReached => f.write_str("player pin limit reached"),
             Self::AlreadyExists => f.write_str("a marker with that name already exists"),
             Self::NotFound => f.write_str("player pin was not found"),
+            Self::ExportDisabled => f.write_str("tile export is disabled"),
+            Self::RateLimited => f.write_str("tile export rate limit exceeded"),
+            Self::TileTooLarge => f.write_str("tile exceeds configured size limit"),
+            Self::InvalidTileCoord => f.write_str("tile coordinates are out of range"),
+            Self::ExportFailed => f.write_str("tile export failed"),
         }
     }
 }
@@ -205,6 +288,80 @@ pub struct PlayerPinView {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct TileExport {
+    pub world: String,
+    pub tile_x: i32,
+    pub tile_z: i32,
+    pub resolution: usize,
+    pub path: String,
+    pub bytes: usize,
+}
+
+pub struct TileExportJob {
+    join: JoinHandle<Result<(), String>>,
+    export: TileExport,
+}
+
+impl TileExportJob {
+    #[must_use]
+    pub fn export(&self) -> &TileExport {
+        &self.export
+    }
+
+    pub fn join(self) -> Result<(), String> {
+        match self.join.join() {
+            Ok(result) => result,
+            Err(_) => Err("tile export worker panicked".to_owned()),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct StoredTile {
+    tile_x: i32,
+    tile_z: i32,
+    version: u64,
+    dirty: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct StoredWorld {
+    name: String,
+    dimension: String,
+    projection: Projection,
+    tiles: Vec<StoredTile>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct StoredMarker {
+    name: String,
+    kind: MarkerKind,
+    world: String,
+    x: f64,
+    y: f64,
+    z: f64,
+    label: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct StoredState {
+    #[serde(default)]
+    version: u32,
+    #[serde(default)]
+    worlds: Vec<StoredWorld>,
+    #[serde(default)]
+    markers: Vec<StoredMarker>,
+    #[serde(default)]
+    total_tile_marks: u64,
+    #[serde(default)]
+    total_dirty_flushes: u64,
+    #[serde(default)]
+    total_tile_exports: u64,
+    #[serde(default)]
+    rejected_exports: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct WebmapPanelSnapshot {
     pub plugin: String,
     pub worlds: usize,
@@ -215,6 +372,8 @@ pub struct WebmapPanelSnapshot {
     pub players_visible: usize,
     pub total_tile_marks: u64,
     pub total_dirty_flushes: u64,
+    pub total_tile_exports: u64,
+    pub rejected_exports: u64,
     pub revision: u64,
 }
 
@@ -270,30 +429,289 @@ impl PlayerPin {
     }
 }
 
-#[derive(Default)]
 struct WebmapState {
+    config: WebmapConfig,
     worlds: BTreeMap<String, WorldIndex>,
     dirty: BTreeSet<DirtyTile>,
     markers: BTreeMap<String, MarkerRecord>,
     players: BTreeMap<PlayerId, PlayerPin>,
+    export_times: VecDeque<u64>,
     total_tile_marks: u64,
     total_dirty_flushes: u64,
+    total_tile_exports: u64,
+    rejected_exports: u64,
     revision: u64,
 }
 
-#[derive(Default)]
+impl Default for WebmapState {
+    fn default() -> Self {
+        Self {
+            config: WebmapConfig::default().normalized(),
+            worlds: BTreeMap::new(),
+            dirty: BTreeSet::new(),
+            markers: BTreeMap::new(),
+            players: BTreeMap::new(),
+            export_times: VecDeque::new(),
+            total_tile_marks: 0,
+            total_dirty_flushes: 0,
+            total_tile_exports: 0,
+            rejected_exports: 0,
+            revision: 0,
+        }
+    }
+}
+
 pub struct WebmapService {
     state: Mutex<WebmapState>,
+    data_dir: Mutex<Option<PathBuf>>,
+    write_lock: Arc<Mutex<()>>,
+    last_written_revision: Arc<Mutex<u64>>,
+}
+
+impl Default for WebmapService {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl WebmapService {
     #[must_use]
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            state: Mutex::new(WebmapState::default()),
+            data_dir: Mutex::new(None),
+            write_lock: Arc::new(Mutex::new(())),
+            last_written_revision: Arc::new(Mutex::new(0)),
+        }
     }
 
     fn lock(&self) -> MutexGuard<'_, WebmapState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    #[must_use]
+    pub fn config(&self) -> WebmapConfig {
+        self.lock().config.clone()
+    }
+
+    pub fn replace_config(&self, config: WebmapConfig) {
+        self.lock().config = config.normalized();
+    }
+
+    pub fn reload_config(&self, store: &dyn ConfigStore) -> SdkResult<WebmapConfig> {
+        let config = load_config(store)?;
+        self.replace_config(config.clone());
+        Ok(config)
+    }
+
+    pub fn persist_config(&self, store: &dyn ConfigStore) -> SdkResult<()> {
+        save_config(store, &self.config())
+    }
+
+    pub fn set_data_dir(&self, dir: PathBuf) {
+        *self.data_dir.lock().unwrap_or_else(PoisonError::into_inner) = Some(dir);
+    }
+
+    fn state_snapshot(&self) -> Option<(PathBuf, u64, StoredState)> {
+        let dir = self
+            .data_dir
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()?;
+        let state = self.lock();
+        let stored = StoredState {
+            version: STATE_VERSION,
+            worlds: state
+                .worlds
+                .iter()
+                .map(|(name, index)| StoredWorld {
+                    name: name.clone(),
+                    dimension: index.dimension.clone(),
+                    projection: index.projection,
+                    tiles: index
+                        .tiles
+                        .iter()
+                        .map(|(&(tile_x, tile_z), tile)| StoredTile {
+                            tile_x,
+                            tile_z,
+                            version: tile.version,
+                            dirty: tile.dirty,
+                        })
+                        .collect(),
+                })
+                .collect(),
+            markers: state
+                .markers
+                .iter()
+                .map(|(name, marker)| StoredMarker {
+                    name: name.clone(),
+                    kind: marker.kind,
+                    world: marker.world.clone(),
+                    x: marker.x,
+                    y: marker.y,
+                    z: marker.z,
+                    label: marker.label.clone(),
+                })
+                .collect(),
+            total_tile_marks: state.total_tile_marks,
+            total_dirty_flushes: state.total_dirty_flushes,
+            total_tile_exports: state.total_tile_exports,
+            rejected_exports: state.rejected_exports,
+        };
+        Some((dir, state.revision, stored))
+    }
+
+    pub fn load_state(&self) -> Result<bool, String> {
+        let Some(dir) = self
+            .data_dir
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+        else {
+            return Ok(false);
+        };
+        let path = confined_read_path(&dir, Path::new(STATE_FILE)).map_err(|e| e.to_string())?;
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(err) => return Err(err.to_string()),
+        };
+        let stored: StoredState =
+            serde_json::from_slice(&bytes).map_err(|err| format!("invalid state: {err}"))?;
+        if stored.version != STATE_VERSION {
+            return Err(format!(
+                "unsupported {STATE_FILE} version {} (expected {STATE_VERSION})",
+                stored.version
+            ));
+        }
+        if stored.worlds.len() > MAX_WORLDS || stored.markers.len() > MAX_MARKERS {
+            return Err("persisted webmap limits exceeded".to_owned());
+        }
+        let mut worlds = BTreeMap::new();
+        let mut dirty = BTreeSet::new();
+        for world in stored.worlds {
+            if !valid_text(&world.name, MAX_WORLD_NAME)
+                || !valid_text(&world.dimension, MAX_DIMENSION_LEN)
+                || world.tiles.len() > MAX_TILES_PER_WORLD
+            {
+                return Err("invalid persisted world".to_owned());
+            }
+            let mut tiles = BTreeMap::new();
+            for tile in world.tiles {
+                if tile.tile_x.abs() > MAX_TILE_COORD || tile.tile_z.abs() > MAX_TILE_COORD {
+                    return Err("invalid persisted tile".to_owned());
+                }
+                if tiles
+                    .insert(
+                        (tile.tile_x, tile.tile_z),
+                        TileRecord {
+                            version: tile.version,
+                            dirty: tile.dirty,
+                        },
+                    )
+                    .is_some()
+                {
+                    return Err("duplicate persisted tile".to_owned());
+                }
+                if tile.dirty {
+                    dirty.insert(DirtyTile {
+                        world: world.name.clone(),
+                        tile_x: tile.tile_x,
+                        tile_z: tile.tile_z,
+                    });
+                }
+            }
+            worlds.insert(
+                world.name,
+                WorldIndex {
+                    dimension: world.dimension,
+                    projection: world.projection,
+                    tiles,
+                },
+            );
+        }
+        let mut markers = BTreeMap::new();
+        for marker in stored.markers {
+            if !valid_name(&marker.name)
+                || !valid_text(&marker.world, MAX_WORLD_NAME)
+                || !valid_coords(marker.x, marker.y, marker.z)
+                || !valid_text(&marker.label, MAX_LABEL_LEN)
+            {
+                return Err("invalid persisted marker".to_owned());
+            }
+            if markers.contains_key(&marker.name) {
+                return Err("duplicate persisted marker".to_owned());
+            }
+            markers.insert(
+                marker.name,
+                MarkerRecord {
+                    kind: marker.kind,
+                    world: marker.world,
+                    x: marker.x,
+                    y: marker.y,
+                    z: marker.z,
+                    label: marker.label,
+                },
+            );
+        }
+        let mut state = self.lock();
+        state.worlds = worlds;
+        state.dirty = dirty;
+        state.markers = markers;
+        state.players.clear();
+        state.export_times.clear();
+        state.total_tile_marks = stored.total_tile_marks;
+        state.total_dirty_flushes = stored.total_dirty_flushes;
+        state.total_tile_exports = stored.total_tile_exports;
+        state.rejected_exports = stored.rejected_exports;
+        state.revision = state.revision.saturating_add(1);
+        Ok(true)
+    }
+
+    pub fn persist_state(&self) -> Result<(), String> {
+        let Some((dir, revision, stored)) = self.state_snapshot() else {
+            return Ok(());
+        };
+        let _guard = self
+            .write_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut last = self
+            .last_written_revision
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if revision < *last {
+            return Ok(());
+        }
+        let bytes = serde_json::to_vec(&stored).map_err(|err| err.to_string())?;
+        let path = confined_write_path(&dir, Path::new(STATE_FILE)).map_err(|e| e.to_string())?;
+        atomic_write(&path, &bytes).map_err(|e| e.to_string())?;
+        *last = revision;
+        Ok(())
+    }
+
+    pub fn persist_state_async(&self) {
+        let Some((dir, revision, stored)) = self.state_snapshot() else {
+            return;
+        };
+        let write_lock = Arc::clone(&self.write_lock);
+        let last_written = Arc::clone(&self.last_written_revision);
+        std::thread::spawn(move || {
+            let _guard = write_lock.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut last = last_written.lock().unwrap_or_else(PoisonError::into_inner);
+            if revision < *last {
+                return;
+            }
+            let Ok(bytes) = serde_json::to_vec(&stored) else {
+                return;
+            };
+            let Ok(path) = confined_write_path(&dir, Path::new(STATE_FILE)) else {
+                return;
+            };
+            if atomic_write(&path, &bytes).is_ok() {
+                *last = revision;
+            }
+        });
     }
 
     pub fn register_world(
@@ -323,6 +741,8 @@ impl WebmapService {
         index.dimension = dimension.to_owned();
         index.projection = projection;
         state.revision += 1;
+        drop(state);
+        self.persist_state_async();
         Ok(())
     }
 
@@ -377,7 +797,7 @@ impl WebmapService {
         });
         state.total_tile_marks = state.total_tile_marks.saturating_add(1);
         state.revision = state.revision.saturating_add(1);
-        Ok(TileView {
+        let view = TileView {
             world: world_key,
             tile_x,
             tile_z,
@@ -393,6 +813,145 @@ impl WebmapService {
             projection: projection_out,
             version,
             dirty: true,
+        };
+        drop(state);
+        self.persist_state_async();
+        Ok(view)
+    }
+
+    /// Marks the tile containing a block dirty using the world's registered metadata.
+    pub fn mark_block_dirty(
+        &self,
+        world: &str,
+        block_x: i32,
+        block_z: i32,
+    ) -> Result<TileView, WebmapError> {
+        let (dimension, projection) = {
+            let state = self.lock();
+            state
+                .worlds
+                .get(world)
+                .map(|index| (index.dimension.clone(), index.projection))
+                .unwrap_or_else(|| ("minecraft:overworld".to_owned(), Projection::default()))
+        };
+        self.mark_tile_dirty(world, block_x, block_z, &dimension, projection)
+    }
+
+    fn world_export_meta(&self, world: &str) -> Option<(String, Projection)> {
+        let state = self.lock();
+        state
+            .worlds
+            .get(world)
+            .map(|index| (index.dimension.clone(), index.projection))
+    }
+
+    fn begin_tile_export(&self, now_ms: u64) -> Result<WebmapConfig, WebmapError> {
+        let mut state = self.lock();
+        let config = state.config.clone();
+        if !config.export_enabled {
+            state.rejected_exports = state.rejected_exports.saturating_add(1);
+            return Err(WebmapError::ExportDisabled);
+        }
+        let window_start = now_ms.saturating_sub(60_000);
+        while state
+            .export_times
+            .front()
+            .is_some_and(|timestamp| *timestamp < window_start)
+        {
+            state.export_times.pop_front();
+        }
+        if state.export_times.len() >= config.max_exports_per_minute {
+            state.rejected_exports = state.rejected_exports.saturating_add(1);
+            state.revision = state.revision.saturating_add(1);
+            return Err(WebmapError::RateLimited);
+        }
+        state.export_times.push_back(now_ms);
+        state.total_tile_exports = state.total_tile_exports.saturating_add(1);
+        state.revision = state.revision.saturating_add(1);
+        Ok(config)
+    }
+
+    /// Exports one 2D tile off the tick thread through a confined atomic file write.
+    pub fn export_tile(
+        &self,
+        server: &mut dyn ServerContext,
+        world: &str,
+        tile_x: i32,
+        tile_z: i32,
+        now_ms: u64,
+    ) -> Result<TileExportJob, WebmapError> {
+        if !valid_text(world, MAX_WORLD_NAME) {
+            return Err(WebmapError::InvalidWorld);
+        }
+        if tile_x.abs() > MAX_TILE_COORD || tile_z.abs() > MAX_TILE_COORD {
+            return Err(WebmapError::InvalidTileCoord);
+        }
+        let config = self.begin_tile_export(now_ms)?;
+        let Some((_dimension, projection)) = self.world_export_meta(world) else {
+            return Err(WebmapError::InvalidWorld);
+        };
+        let Some(dir) = self
+            .data_dir
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+        else {
+            return Err(WebmapError::ExportFailed);
+        };
+        let min_block_x = tile_x.saturating_mul(TILE_BLOCKS);
+        let min_block_z = tile_z.saturating_mul(TILE_BLOCKS);
+        let resolution = config.tile_resolution;
+        let world_id = WorldId::new(world).map_err(|_| WebmapError::InvalidWorld)?;
+        let mut pixels = Vec::with_capacity(resolution.saturating_mul(resolution));
+        let mut sampled = false;
+        let _ = server.with_world(&world_id, &mut |level| {
+            sampled = true;
+            let step = (TILE_BLOCKS as usize / resolution).max(1);
+            for py in 0..resolution {
+                for px in 0..resolution {
+                    let bx = min_block_x.saturating_add((px * step) as i32);
+                    let bz = min_block_z.saturating_add((py * step) as i32);
+                    let y = level.highest_block_y(bx, bz);
+                    let block = level.get_block(BlockPos::new(bx, y, bz));
+                    pixels.push(block_color(&block));
+                }
+            }
+        });
+        if !sampled {
+            return Err(WebmapError::ExportFailed);
+        }
+        let snapshot = TileSnapshot {
+            world: world.to_owned(),
+            tile_x,
+            tile_z,
+            min_block_x,
+            min_block_z,
+            resolution,
+            projection,
+            pixels,
+        };
+        let bytes = encode_tile(&snapshot, config.max_tile_bytes)?;
+        let relative = tile_relative_path(world, tile_x, tile_z);
+        let path_text = relative.to_string_lossy().replace('\\', "/");
+        let byte_len = bytes.len();
+        let write_dir = dir.clone();
+        let write_rel = relative.clone();
+        self.persist_state_async();
+        let join = std::thread::spawn(move || -> Result<(), String> {
+            let path = confined_write_path(&write_dir, &write_rel)
+                .map_err(|err| format!("resolve tile path: {err}"))?;
+            atomic_write(&path, &bytes).map_err(|err| format!("write {}: {err}", path.display()))
+        });
+        Ok(TileExportJob {
+            join,
+            export: TileExport {
+                world: world.to_owned(),
+                tile_x,
+                tile_z,
+                resolution,
+                path: path_text,
+                bytes: byte_len,
+            },
         })
     }
 
@@ -477,6 +1036,10 @@ impl WebmapService {
         if !flushed.is_empty() {
             state.revision = state.revision.saturating_add(1);
         }
+        drop(state);
+        if !flushed.is_empty() {
+            self.persist_state_async();
+        }
         flushed
     }
 
@@ -521,6 +1084,8 @@ impl WebmapService {
         let view = Self::marker_view(name, &record);
         state.markers.insert(name.to_owned(), record);
         state.revision = state.revision.saturating_add(1);
+        drop(state);
+        self.persist_state_async();
         Ok(view)
     }
 
@@ -530,6 +1095,10 @@ impl WebmapService {
         let removed = state.markers.remove(name).is_some();
         if removed {
             state.revision = state.revision.saturating_add(1);
+        }
+        drop(state);
+        if removed {
+            self.persist_state_async();
         }
         removed
     }
@@ -684,6 +1253,8 @@ impl WebmapService {
             players_visible,
             total_tile_marks: state.total_tile_marks,
             total_dirty_flushes: state.total_dirty_flushes,
+            total_tile_exports: state.total_tile_exports,
+            rejected_exports: state.rejected_exports,
             revision: state.revision,
         }
     }
@@ -718,6 +1289,133 @@ impl WebmapService {
                 PanelWidget::log(lines),
             ])
     }
+}
+
+struct TileSnapshot {
+    world: String,
+    tile_x: i32,
+    tile_z: i32,
+    min_block_x: i32,
+    min_block_z: i32,
+    resolution: usize,
+    projection: Projection,
+    pixels: Vec<String>,
+}
+
+fn block_color(block: &BlockState) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in block.material.to_string().bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    let r = 64 + ((hash >> 16) & 0x7f) as u8;
+    let g = 64 + ((hash >> 8) & 0x7f) as u8;
+    let b = 64 + (hash & 0x7f) as u8;
+    format!("#{r:02x}{g:02x}{b:02x}")
+}
+
+fn encode_tile(snapshot: &TileSnapshot, max_bytes: usize) -> Result<Vec<u8>, WebmapError> {
+    let value = serde_json::json!({
+        "format": 1,
+        "world": &snapshot.world,
+        "tile_x": snapshot.tile_x,
+        "tile_z": snapshot.tile_z,
+        "min_block_x": snapshot.min_block_x,
+        "min_block_z": snapshot.min_block_z,
+        "resolution": snapshot.resolution,
+        "projection": snapshot.projection.as_str(),
+        "pixels": &snapshot.pixels,
+    });
+    let bytes = serde_json::to_vec(&value).map_err(|_| WebmapError::ExportFailed)?;
+    if bytes.len() > max_bytes {
+        return Err(WebmapError::TileTooLarge);
+    }
+    Ok(bytes)
+}
+
+fn tile_relative_path(world: &str, tile_x: i32, tile_z: i32) -> PathBuf {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut encoded = String::with_capacity(world.len() * 2);
+    for byte in world.bytes() {
+        encoded.push(char::from(HEX[usize::from(byte >> 4)]));
+        encoded.push(char::from(HEX[usize::from(byte & 0x0f)]));
+    }
+    PathBuf::from("tiles")
+        .join(encoded)
+        .join(format!("{tile_x}_{tile_z}.json"))
+}
+
+fn update_player_pin(service: &WebmapService, server: &mut dyn ServerContext, player_id: PlayerId) {
+    let mut snapshot: Option<(String, String, f64, f64, f64, f64, bool)> = None;
+    let _ = server.with_player(player_id, &mut |player| {
+        let location = player.location();
+        snapshot = Some((
+            player.name().to_owned(),
+            location.world.as_str().to_owned(),
+            location.x,
+            location.y,
+            location.z,
+            f64::from(location.yaw),
+            player.is_vanished(),
+        ));
+    });
+    if let Some((name, world, x, y, z, yaw, vanished)) = snapshot
+        && service
+            .update_player(player_id, &name, &world, x, y, z, yaw)
+            .is_ok()
+    {
+        let _ = service.set_player_vanish(player_id, vanished);
+    }
+}
+
+fn register_events(ctx: &mut PluginContext<'_>, service: Arc<WebmapService>) {
+    let join_service = Arc::clone(&service);
+    ctx.subscribe::<PlayerJoinEvent>(EventPriority::Normal, move |event, server| {
+        update_player_pin(&join_service, server, event.player);
+    });
+    let move_service = Arc::clone(&service);
+    ctx.subscribe::<PlayerMoveEvent>(EventPriority::Normal, move |event, server| {
+        if event.cancelled {
+            return;
+        }
+        let mut snapshot: Option<(String, bool)> = None;
+        let _ = server.with_player(event.player, &mut |player| {
+            snapshot = Some((player.name().to_owned(), player.is_vanished()));
+        });
+        if let Some((name, vanished)) = snapshot
+            && move_service
+                .update_player(
+                    event.player,
+                    &name,
+                    event.to.world.as_str(),
+                    event.to.x,
+                    event.to.y,
+                    event.to.z,
+                    f64::from(event.to.yaw),
+                )
+                .is_ok()
+        {
+            let _ = move_service.set_player_vanish(event.player, vanished);
+        }
+    });
+    let quit_service = Arc::clone(&service);
+    ctx.subscribe::<PlayerQuitEvent>(EventPriority::Normal, move |event, _server| {
+        let _ = quit_service.remove_player(event.player);
+    });
+    let break_service = Arc::clone(&service);
+    ctx.subscribe::<BlockBreakEvent>(EventPriority::Normal, move |event, _server| {
+        if event.cancelled {
+            return;
+        }
+        let _ = break_service.mark_block_dirty(event.world.as_str(), event.pos.x, event.pos.z);
+    });
+    let place_service = Arc::clone(&service);
+    ctx.subscribe::<BlockPlaceEvent>(EventPriority::Normal, move |event, _server| {
+        if event.cancelled {
+            return;
+        }
+        let _ = place_service.mark_block_dirty(event.world.as_str(), event.pos.x, event.pos.z);
+    });
 }
 
 pub fn plugin_meta() -> PluginMeta {
@@ -802,11 +1500,21 @@ fn handle_webmap_command(
 ) -> CommandResult {
     let Some(sub) = ctx.args.first().map(String::as_str) else {
         let usage = format!(
-            "{WEBMAP_PREFIX} Usage: /webmap <status|markers|addmarker|delmarker|players|dirty|flush|export>"
+            "{WEBMAP_PREFIX} Usage: /webmap <status|markers|addmarker|delmarker|players|dirty|flush|export|exporttile|reload>"
         );
         sink.send_message(&usage);
         return CommandResult::Usage(usage);
     };
+    let required = if sub == "exporttile" {
+        EXPORT_PERMISSION
+    } else {
+        ADMIN_PERMISSION
+    };
+    if !ctx.actor.has_permission(server.permissions(), required) {
+        let message = format!("{WEBMAP_PREFIX} You do not have permission to use /webmap {sub}.");
+        sink.send_message(&message);
+        return CommandResult::Denied(message);
+    }
     match sub {
         "status" => {
             let snapshot = service.panel_snapshot();
@@ -960,6 +1668,59 @@ fn handle_webmap_command(
             sink.send_message(&message);
             CommandResult::Ok(Some(message))
         }
+        "exporttile" => {
+            let (Some(world), Some(tile_x_arg), Some(tile_z_arg)) =
+                (ctx.args.get(1), ctx.args.get(2), ctx.args.get(3))
+            else {
+                let usage =
+                    format!("{WEBMAP_PREFIX} Usage: /webmap exporttile <world> <tile_x> <tile_z>");
+                sink.send_message(&usage);
+                return CommandResult::Usage(usage);
+            };
+            let (Ok(tile_x), Ok(tile_z)) = (tile_x_arg.parse::<i32>(), tile_z_arg.parse::<i32>())
+            else {
+                let message = format!("{WEBMAP_PREFIX} Tile coordinates must be integers.");
+                sink.send_message(&message);
+                return CommandResult::Error(message);
+            };
+            match service.export_tile(server, world, tile_x, tile_z, current_millis()) {
+                Ok(job) => {
+                    let export = job.export().clone();
+                    let message = format!(
+                        "{WEBMAP_PREFIX} Queued 2D tile export {} ({} bytes, {}x{} px).",
+                        export.path, export.bytes, export.resolution, export.resolution
+                    );
+                    sink.send_message(&message);
+                    CommandResult::Ok(Some(message))
+                }
+                Err(err) => {
+                    let message = format!("{WEBMAP_PREFIX} Export failed: {err}");
+                    sink.send_message(&message);
+                    CommandResult::Error(message)
+                }
+            }
+        }
+        "reload" => {
+            let store = ScopedConfigStore::new(server.config(), PLUGIN_NAME);
+            match service.reload_config(&store) {
+                Ok(config) => {
+                    let message = format!(
+                        "{WEBMAP_PREFIX} Reloaded {CONFIG_PATH} (export_enabled={}, resolution={}, max_tile_bytes={}, max_exports_per_minute={})",
+                        config.export_enabled,
+                        config.tile_resolution,
+                        config.max_tile_bytes,
+                        config.max_exports_per_minute
+                    );
+                    sink.send_message(&message);
+                    CommandResult::Ok(Some(message))
+                }
+                Err(err) => {
+                    let message = format!("{WEBMAP_PREFIX} Reload failed: {err}");
+                    sink.send_message(&message);
+                    CommandResult::Error(message)
+                }
+            }
+        }
         "export" => {
             let json = service.panel_snapshot_json();
             let message = format!(
@@ -983,17 +1744,43 @@ impl Plugin for SunriseWebmapPlugin {
     }
 
     fn on_enable(&mut self, ctx: &mut PluginContext<'_>) -> SdkResult<()> {
+        let config_result = {
+            let store = ctx.config();
+            let loaded = load_config(&store);
+            if !store.exists(CONFIG_PATH) {
+                let config = WebmapConfig::default().normalized();
+                save_config(&store, &config)?;
+                Ok(config)
+            } else {
+                loaded
+            }
+        };
+        let config = match config_result {
+            Ok(config) => config,
+            Err(err) => {
+                ctx.logger().warn(
+                    PLUGIN_NAME,
+                    &format!("failed to load config, using defaults: {err}"),
+                );
+                WebmapConfig::default().normalized()
+            }
+        };
+        self.service.replace_config(config);
+        self.service.set_data_dir(ctx.data_dir());
+        if let Err(err) = self.service.load_state() {
+            ctx.logger()
+                .warn(PLUGIN_NAME, &format!("failed to load state: {err}"));
+        }
         let service = Arc::clone(&self.service);
         ctx.register_command(
             CommandSpec::new("webmap")
                 .alias("map")
-                .permission(ADMIN_PERMISSION)
                 .description("Manage web map tiles, markers and player pins")
-                .usage("/webmap <status|markers|addmarker|delmarker|players|dirty|flush|export>")
-                .subcommand(CommandSpec::new("status"))
-                .subcommand(CommandSpec::new("markers"))
+                .usage("/webmap <status|markers|addmarker|delmarker|players|dirty|flush|export|exporttile|reload>")
+                .subcommand(CommandSpec::new("status").permission(ADMIN_PERMISSION))
+                .subcommand(CommandSpec::new("markers").permission(ADMIN_PERMISSION))
                 .subcommand(
-                    CommandSpec::new("addmarker")
+                    CommandSpec::new("addmarker").permission(ADMIN_PERMISSION)
                         .arg(ArgSpec::required("name"))
                         .arg(ArgSpec::required("kind"))
                         .arg(ArgSpec::required("world"))
@@ -1002,27 +1789,48 @@ impl Plugin for SunriseWebmapPlugin {
                         .arg(ArgSpec::required("z"))
                         .arg(ArgSpec::required("label").with_type(ArgumentType::GreedyString)),
                 )
-                .subcommand(CommandSpec::new("delmarker").arg(ArgSpec::required("name")))
-                .subcommand(CommandSpec::new("players"))
-                .subcommand(CommandSpec::new("dirty"))
-                .subcommand(CommandSpec::new("flush"))
-                .subcommand(CommandSpec::new("export")),
+                .subcommand(CommandSpec::new("delmarker").permission(ADMIN_PERMISSION).arg(ArgSpec::required("name")))
+                .subcommand(CommandSpec::new("players").permission(ADMIN_PERMISSION))
+                .subcommand(CommandSpec::new("dirty").permission(ADMIN_PERMISSION))
+                .subcommand(CommandSpec::new("flush").permission(ADMIN_PERMISSION))
+                .subcommand(CommandSpec::new("export").permission(ADMIN_PERMISSION))
+                .subcommand(
+                    CommandSpec::new("exporttile").permission(EXPORT_PERMISSION)
+                        .arg(ArgSpec::required("world"))
+                        .arg(ArgSpec::required("tile_x"))
+                        .arg(ArgSpec::required("tile_z")),
+                )
+                .subcommand(CommandSpec::new("reload").permission(ADMIN_PERMISSION)),
             Box::new(move |command_ctx, server, sink| {
                 handle_webmap_command(&service, command_ctx, server, sink)
             }),
         )?;
+        register_events(ctx, Arc::clone(&self.service));
         ctx.register_service(Arc::clone(&self.service))?;
         ctx.logger().info(PLUGIN_NAME, "enabled");
         Ok(())
     }
 
     fn on_disable(&mut self, ctx: &mut PluginContext<'_>) -> SdkResult<()> {
+        let persist_result = {
+            let store = ctx.config();
+            self.service.persist_config(&store)
+        };
+        if let Err(err) = persist_result {
+            ctx.logger()
+                .warn(PLUGIN_NAME, &format!("failed to persist config: {err}"));
+        }
+        if let Err(err) = self.service.persist_state() {
+            ctx.logger()
+                .warn(PLUGIN_NAME, &format!("failed to persist state: {err}"));
+        }
         ctx.logger().info(PLUGIN_NAME, "disabled");
         Ok(())
     }
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
 
@@ -1240,6 +2048,232 @@ mod tests {
         );
     }
 
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "sunrise-webmap-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        dir
+    }
+
+    fn test_host_with_world(dir: &Path) -> (LiveServerHost, WorldId) {
+        use sunrise_plugin_sdk::item::MaterialId;
+        use sunrise_plugin_sdk::world::{MockWorld, World};
+
+        let world = ok(WorldId::new("world"));
+        let mut mock_world = MockWorld::new(world.clone());
+        let stone = BlockState::new(MaterialId::vanilla("stone"));
+        ok(mock_world.set_block(BlockPos::new(0, 64, 0), stone.clone()));
+        ok(mock_world.set_block(BlockPos::new(16, 70, 16), stone));
+        let mut host = LiveServerHost::new();
+        host.server_mut().set_data_dir(dir.to_path_buf());
+        host.server_mut().add_world(mock_world);
+        (host, world)
+    }
+
+    #[test]
+    fn crash_restart_restores_worlds_tiles_markers_and_stats() {
+        let dir = temp_dir("restart");
+        let service = WebmapService::new();
+        service.set_data_dir(dir.clone());
+        ok(service.register_world("world", "minecraft:overworld", Projection::Isometric));
+        ok(service.mark_tile_dirty(
+            "world",
+            512,
+            1023,
+            "minecraft:overworld",
+            Projection::Isometric,
+        ));
+        ok(service.add_marker("spawn", MarkerKind::Spawn, "world", 1.0, 64.0, 2.0, "Spawn"));
+        service.persist_state().expect("persist");
+
+        let restarted = WebmapService::new();
+        restarted.set_data_dir(dir.clone());
+        assert!(ok(restarted.load_state()));
+        assert_eq!(restarted.markers().len(), 1);
+        assert_eq!(restarted.world_tiles("world").len(), 1);
+        assert_eq!(restarted.dirty_tiles().len(), 1);
+        assert_eq!(restarted.panel_snapshot().total_tile_marks, 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn tile_export_writes_confined_2d_json_and_enforces_caps_and_rate() {
+        let dir = temp_dir("export");
+        let (mut host, _world) = test_host_with_world(&dir);
+        let service = WebmapService::new();
+        service.set_data_dir(dir.clone());
+        service.replace_config(WebmapConfig {
+            tile_resolution: 8,
+            max_tile_bytes: 262_144,
+            max_exports_per_minute: 1,
+            export_enabled: true,
+        });
+        ok(service.register_world("world", "minecraft:overworld", Projection::Isometric));
+        let job = ok(service.export_tile(&mut host, "world", 0, 0, 1_000));
+        let export = job.export().clone();
+        assert_eq!(export.resolution, 8);
+        assert_eq!(export.path, "tiles/776f726c64/0_0.json");
+        job.join().expect("join export");
+        let path = dir.join(&export.path);
+        assert!(path.exists());
+        let raw = std::fs::read(&path).expect("read tile");
+        let value: serde_json::Value = ok(serde_json::from_slice(&raw));
+        assert_eq!(value["world"], "world");
+        assert_eq!(value["resolution"], 8);
+        assert_eq!(value["pixels"].as_array().map(Vec::len), Some(64));
+        assert!(matches!(
+            service.export_tile(&mut host, "world", 1, 0, 2_000),
+            Err(WebmapError::RateLimited)
+        ));
+        let later = ok(service.export_tile(&mut host, "world", 1, 0, 61_001));
+        later.join().expect("later export");
+        assert_eq!(service.panel_snapshot().total_tile_exports, 2);
+        assert_eq!(service.panel_snapshot().rejected_exports, 1);
+
+        service.replace_config(WebmapConfig {
+            tile_resolution: 32,
+            max_tile_bytes: 1_024,
+            max_exports_per_minute: 10,
+            export_enabled: true,
+        });
+        assert!(matches!(
+            service.export_tile(&mut host, "world", 2, 0, 61_002),
+            Err(WebmapError::TileTooLarge)
+        ));
+        assert!(matches!(
+            service.export_tile(&mut host, "missing", 0, 0, 61_003),
+            Err(WebmapError::InvalidWorld)
+        ));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tile_export_rejects_symlinked_destinations() {
+        let dir = temp_dir("symlink");
+        let outside = temp_dir("outside");
+        let (mut host, _world) = test_host_with_world(&dir);
+        std::os::unix::fs::symlink(&outside, dir.join("tiles")).expect("symlink");
+        let service = WebmapService::new();
+        service.set_data_dir(dir.clone());
+        service.replace_config(WebmapConfig {
+            tile_resolution: 8,
+            max_tile_bytes: 262_144,
+            max_exports_per_minute: 10,
+            export_enabled: true,
+        });
+        ok(service.register_world("world", "minecraft:overworld", Projection::Isometric));
+        let job = ok(service.export_tile(&mut host, "world", 0, 0, 1_000));
+        assert!(job.join().is_err());
+        assert!(!outside.join("tiles").exists());
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(outside);
+    }
+
+    #[test]
+    fn join_move_block_and_quit_hooks_update_tiles_and_pins() {
+        use sunrise_plugin_sdk::entity::EquipmentSlot;
+        use sunrise_plugin_sdk::event::{dispatch_event, dispatch_event_observe};
+        use sunrise_plugin_sdk::events::block::{BlockBreakEvent, BlockPlaceEvent};
+        use sunrise_plugin_sdk::events::player::{
+            PlayerJoinEvent, PlayerMoveEvent, PlayerQuitEvent,
+        };
+        use sunrise_plugin_sdk::item::MaterialId;
+        use sunrise_plugin_sdk::player::MockPlayer;
+        use sunrise_plugin_sdk::spatial::Location;
+        use sunrise_plugin_sdk::world::BlockState;
+
+        let dir = temp_dir("hooks");
+        let (mut host, world) = test_host_with_world(&dir);
+        let plugin = SunriseWebmapPlugin::new();
+        let service = plugin.service();
+        let mut manager = PluginManager::new();
+        assert!(manager.register(Box::new(plugin)).is_ok());
+        assert!(manager.enable_plugin(PLUGIN_NAME, &mut host).is_ok());
+        let player = player(7);
+        host.server_mut().add_player(MockPlayer::new(
+            player,
+            "Steve",
+            Location::at(world.clone(), 1.0, 64.0, 2.0),
+        ));
+        ok(dispatch_event_observe(
+            &mut host,
+            &mut PlayerJoinEvent {
+                player,
+                join_message: None,
+            },
+        ));
+        assert_eq!(service.visible_players().len(), 1);
+        let mut tile_event = BlockBreakEvent {
+            pos: BlockPos::new(20, 64, 20),
+            world: world.clone(),
+            block: BlockState::new(MaterialId::vanilla("stone")),
+            player,
+            drop_items: true,
+            exp_to_drop: 0,
+            cancelled: false,
+        };
+        ok(dispatch_event(&mut host, &mut tile_event));
+        let mut place = BlockPlaceEvent {
+            pos: BlockPos::new(20, 64, 20),
+            world: world.clone(),
+            block: BlockState::new(MaterialId::vanilla("stone")),
+            replaced_state: BlockState::air(),
+            player,
+            hand: EquipmentSlot::Hand,
+            cancelled: false,
+        };
+        ok(dispatch_event(&mut host, &mut place));
+        assert!(!service.dirty_tiles().is_empty());
+        assert!(service.panel_snapshot().total_tile_marks >= 2);
+        let dest = Location::at(world, 30.0, 65.0, 40.0);
+        let mut move_event = PlayerMoveEvent {
+            player,
+            from: Location::at(ok(WorldId::new("world")), 1.0, 64.0, 2.0),
+            to: dest,
+            cancelled: false,
+        };
+        ok(dispatch_event(&mut host, &mut move_event));
+        let pin = service.visible_players().into_iter().next().expect("pin");
+        assert_eq!((pin.x, pin.y, pin.z), (30.0, 65.0, 40.0));
+        ok(dispatch_event_observe(
+            &mut host,
+            &mut PlayerQuitEvent {
+                player,
+                quit_message: None,
+            },
+        ));
+        assert!(service.visible_players().is_empty());
+        assert!(manager.disable_plugin(PLUGIN_NAME, &mut host).is_ok());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn config_round_trip_is_normalized() {
+        use sunrise_plugin_sdk::config::MemoryConfigStore;
+
+        let store = MemoryConfigStore::new();
+        let config = WebmapConfig {
+            export_enabled: false,
+            tile_resolution: 1,
+            max_tile_bytes: 99_999_999,
+            max_exports_per_minute: 0,
+        };
+        let normalized = config.clone().normalized();
+        assert_eq!(normalized.tile_resolution, 8);
+        assert_eq!(normalized.max_tile_bytes, MAX_TILE_BYTES_LIMIT);
+        assert_eq!(normalized.max_exports_per_minute, 1);
+        ok(save_config(&store, &config));
+        assert_eq!(ok(load_config(&store)), normalized);
+    }
+
     #[test]
     fn snapshot_json_and_lifecycle() {
         let service = WebmapService::new();
@@ -1293,7 +2327,9 @@ mod tests {
             assert!(!descriptor.contains(secret));
         }
 
+        let dir = temp_dir("lifecycle");
         let mut host = LiveServerHost::new();
+        host.server_mut().set_data_dir(dir.clone());
         let mut manager = PluginManager::new();
         assert!(
             manager
@@ -1303,5 +2339,6 @@ mod tests {
         assert!(manager.enable_plugin(PLUGIN_NAME, &mut host).is_ok());
         assert_eq!(manager.state(PLUGIN_NAME), Some(&PluginState::Enabled));
         assert!(manager.disable_plugin(PLUGIN_NAME, &mut host).is_ok());
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

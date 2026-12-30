@@ -3,20 +3,37 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+use sunrise_plugin_sdk::admin::BanEntry;
 use sunrise_plugin_sdk::admin_panel::{PanelDescriptor, PanelWidget};
 use sunrise_plugin_sdk::command::{ArgSpec, CommandContext, CommandSpec};
 use sunrise_plugin_sdk::component::Component;
-use sunrise_plugin_sdk::error::SdkResult;
+use sunrise_plugin_sdk::config::{ConfigStore, ScopedConfigStore};
+use sunrise_plugin_sdk::error::{SdkError, SdkResult};
+use sunrise_plugin_sdk::event::EventPriority;
+use sunrise_plugin_sdk::events::entity::EntityDamageByEntityEvent;
+use sunrise_plugin_sdk::events::player::{PlayerMoveEvent, PlayerQuitEvent};
 use sunrise_plugin_sdk::identity::PlayerId;
 use sunrise_plugin_sdk::plugin::{ApiVersion, CommandResult, PluginMeta};
 use sunrise_plugin_sdk::prelude::{Plugin, PluginContext, ServerContext};
+use sunrise_plugin_sdk::spatial::{BlockPos, Location};
+use sunrise_plugin_sdk::world_services::GameMode;
+
+mod storage;
+use crate::storage::{atomic_write, confined_read_path, confined_write_path};
 
 pub const PLUGIN_NAME: &str = "sunrise-anticheat";
 pub const AC_PREFIX: &str = "[Anticheat]";
 pub const ADMIN_PERMISSION: &str = "sunrise.anticheat.admin";
+pub const STAFF_PERMISSION: &str = "sunrise.anticheat.staff";
+pub const CONFIG_PATH: &str = "anticheat.toml";
+pub const STATE_FILE: &str = "anticheat-state.json";
+const STATE_VERSION: u32 = 1;
+pub const MAX_AUDIT_ENTRIES: usize = 128;
 pub const MAX_MONITORED_PLAYERS: usize = 4_096;
 pub const MAX_PENDING_ALERTS: usize = 256;
 pub const DEFAULT_MAX_SPEED_BPS: f64 = 7.5;
@@ -32,6 +49,40 @@ pub const DEFAULT_KICK_AT: u32 = 10;
 pub const DEFAULT_BAN_AT: u32 = 20;
 pub const DEFAULT_DECAY_INTERVAL_MS: u64 = 10_000;
 pub const DEFAULT_DECAY_AMOUNT: u32 = 1;
+
+fn current_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+pub fn load_config(store: &dyn ConfigStore) -> SdkResult<AnticheatConfig> {
+    match store.load_raw(CONFIG_PATH)? {
+        Some(raw) => {
+            let config: AnticheatConfig = toml::from_str(&raw)
+                .map_err(|err| SdkError::ConfigError(format!("invalid {CONFIG_PATH}: {err}")))?;
+            if !config.validate() {
+                return Err(SdkError::ConfigError(format!(
+                    "invalid {CONFIG_PATH}: thresholds must be positive, finite and ordered"
+                )));
+            }
+            Ok(config)
+        }
+        None => Ok(AnticheatConfig::default()),
+    }
+}
+
+pub fn save_config(store: &dyn ConfigStore, config: &AnticheatConfig) -> SdkResult<()> {
+    if !config.validate() {
+        return Err(SdkError::ConfigError(
+            "refusing to save invalid anticheat config".to_owned(),
+        ));
+    }
+    let raw = toml::to_string(config)
+        .map_err(|err| SdkError::ConfigError(format!("failed to render {CONFIG_PATH}: {err}")))?;
+    store.save_raw(CONFIG_PATH, &raw)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AnticheatError {
@@ -144,6 +195,7 @@ impl CheckKind {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct AnticheatConfig {
     pub max_speed_bps: f64,
     pub max_airborne_ticks: u32,
@@ -285,6 +337,51 @@ pub struct PlayerViolationView {
     pub total_events: u64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditEntry {
+    pub timestamp_ms: u64,
+    pub player: u128,
+    pub name: String,
+    pub action: ProgressiveAction,
+    pub vl: u32,
+    pub checks: Vec<CheckKind>,
+    pub manual: bool,
+    pub reason: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct StoredPlayer {
+    player: PlayerId,
+    name: String,
+    vl: u32,
+    last_violation_ms: u64,
+    last_decay_ms: u64,
+    highest_action: u8,
+    total_events: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct StoredState {
+    #[serde(default)]
+    version: u32,
+    #[serde(default)]
+    players: Vec<StoredPlayer>,
+    #[serde(default)]
+    check_counts: [u64; 8],
+    #[serde(default)]
+    alerts_enabled: bool,
+    #[serde(default)]
+    total_decays: u64,
+    #[serde(default)]
+    warnings_issued: u64,
+    #[serde(default)]
+    kicks_issued: u64,
+    #[serde(default)]
+    bans_issued: u64,
+    #[serde(default)]
+    audit_log: Vec<AuditEntry>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct AnticheatPanelSnapshot {
     pub plugin: String,
@@ -298,6 +395,7 @@ pub struct AnticheatPanelSnapshot {
     pub bans_issued: u64,
     pub alerts_enabled: bool,
     pub pending_alerts: usize,
+    pub audit_entries: usize,
     pub revision: u64,
 }
 
@@ -311,11 +409,21 @@ struct PlayerState {
     total_events: u64,
 }
 
+#[derive(Clone, Debug, Default)]
+struct Activity {
+    window_start_ms: u64,
+    move_packets: u32,
+    attack_clicks: u32,
+    last_move_ms: Option<u64>,
+}
+
 struct AnticheatState {
     config: AnticheatConfig,
     players: BTreeMap<PlayerId, PlayerState>,
     check_counts: [u64; 8],
     pending_alerts: Vec<AlertRecord>,
+    audit_log: Vec<AuditEntry>,
+    activity: BTreeMap<PlayerId, Activity>,
     alerts_enabled: bool,
     total_decays: u64,
     warnings_issued: u64,
@@ -331,6 +439,8 @@ impl Default for AnticheatState {
             players: BTreeMap::new(),
             check_counts: [0; 8],
             pending_alerts: Vec::new(),
+            audit_log: Vec::new(),
+            activity: BTreeMap::new(),
             alerts_enabled: true,
             total_decays: 0,
             warnings_issued: 0,
@@ -343,6 +453,9 @@ impl Default for AnticheatState {
 
 pub struct AnticheatService {
     state: Mutex<AnticheatState>,
+    data_dir: Mutex<Option<PathBuf>>,
+    write_lock: Arc<Mutex<()>>,
+    last_written_revision: Arc<Mutex<u64>>,
 }
 
 impl Default for AnticheatService {
@@ -365,6 +478,9 @@ impl AnticheatService {
     pub fn new() -> Self {
         Self {
             state: Mutex::new(AnticheatState::default()),
+            data_dir: Mutex::new(None),
+            write_lock: Arc::new(Mutex::new(())),
+            last_written_revision: Arc::new(Mutex::new(0)),
         }
     }
 
@@ -377,11 +493,168 @@ impl AnticheatService {
                 config,
                 ..AnticheatState::default()
             }),
+            data_dir: Mutex::new(None),
+            write_lock: Arc::new(Mutex::new(())),
+            last_written_revision: Arc::new(Mutex::new(0)),
         })
     }
 
     fn lock(&self) -> MutexGuard<'_, AnticheatState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn set_data_dir(&self, dir: PathBuf) {
+        *self.data_dir.lock().unwrap_or_else(PoisonError::into_inner) = Some(dir);
+    }
+
+    pub fn reload_config(&self, store: &dyn ConfigStore) -> SdkResult<AnticheatConfig> {
+        let config = load_config(store)?;
+        self.set_config(config.clone())
+            .map_err(|err| SdkError::ConfigError(err.to_string()))?;
+        Ok(config)
+    }
+
+    pub fn persist_config(&self, store: &dyn ConfigStore) -> SdkResult<()> {
+        save_config(store, &self.config())
+    }
+
+    fn state_snapshot(&self) -> Option<(PathBuf, u64, StoredState)> {
+        let dir = self
+            .data_dir
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()?;
+        let state = self.lock();
+        let stored = StoredState {
+            version: STATE_VERSION,
+            players: state
+                .players
+                .iter()
+                .map(|(player, entry)| StoredPlayer {
+                    player: *player,
+                    name: entry.name.clone(),
+                    vl: entry.vl,
+                    last_violation_ms: entry.last_violation_ms,
+                    last_decay_ms: entry.last_decay_ms,
+                    highest_action: entry.highest_action,
+                    total_events: entry.total_events,
+                })
+                .collect(),
+            check_counts: state.check_counts,
+            alerts_enabled: state.alerts_enabled,
+            total_decays: state.total_decays,
+            warnings_issued: state.warnings_issued,
+            kicks_issued: state.kicks_issued,
+            bans_issued: state.bans_issued,
+            audit_log: state.audit_log.clone(),
+        };
+        Some((dir, state.revision, stored))
+    }
+
+    pub fn load_state(&self) -> Result<bool, String> {
+        let Some(dir) = self
+            .data_dir
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+        else {
+            return Ok(false);
+        };
+        let path = confined_read_path(&dir, Path::new(STATE_FILE)).map_err(|e| e.to_string())?;
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(err) => return Err(err.to_string()),
+        };
+        let stored: StoredState =
+            serde_json::from_slice(&bytes).map_err(|err| format!("invalid state: {err}"))?;
+        if stored.version != STATE_VERSION {
+            return Err(format!(
+                "unsupported {STATE_FILE} version {} (expected {STATE_VERSION})",
+                stored.version
+            ));
+        }
+        if stored.players.len() > MAX_MONITORED_PLAYERS
+            || stored.audit_log.len() > MAX_AUDIT_ENTRIES
+        {
+            return Err("persisted anticheat limits exceeded".to_owned());
+        }
+        let mut players = BTreeMap::new();
+        for entry in stored.players {
+            if !valid_name(&entry.name) || entry.highest_action > 3 {
+                return Err("invalid persisted player state".to_owned());
+            }
+            players.insert(
+                entry.player,
+                PlayerState {
+                    name: entry.name,
+                    vl: entry.vl,
+                    last_violation_ms: entry.last_violation_ms,
+                    last_decay_ms: entry.last_decay_ms,
+                    highest_action: entry.highest_action,
+                    total_events: entry.total_events,
+                },
+            );
+        }
+        let mut state = self.lock();
+        state.players = players;
+        state.check_counts = stored.check_counts;
+        state.alerts_enabled = stored.alerts_enabled;
+        state.total_decays = stored.total_decays;
+        state.warnings_issued = stored.warnings_issued;
+        state.kicks_issued = stored.kicks_issued;
+        state.bans_issued = stored.bans_issued;
+        state.audit_log = stored.audit_log;
+        state.pending_alerts.clear();
+        state.activity.clear();
+        state.revision = state.revision.saturating_add(1);
+        Ok(true)
+    }
+
+    pub fn persist_state(&self) -> Result<(), String> {
+        let Some((dir, revision, stored)) = self.state_snapshot() else {
+            return Ok(());
+        };
+        let _guard = self
+            .write_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut last = self
+            .last_written_revision
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if revision < *last {
+            return Ok(());
+        }
+        let bytes = serde_json::to_vec(&stored).map_err(|err| err.to_string())?;
+        let path = confined_write_path(&dir, Path::new(STATE_FILE)).map_err(|e| e.to_string())?;
+        atomic_write(&path, &bytes).map_err(|e| e.to_string())?;
+        *last = revision;
+        Ok(())
+    }
+
+    pub fn persist_state_async(&self) {
+        let Some((dir, revision, stored)) = self.state_snapshot() else {
+            return;
+        };
+        let write_lock = Arc::clone(&self.write_lock);
+        let last_written = Arc::clone(&self.last_written_revision);
+        std::thread::spawn(move || {
+            let _guard = write_lock.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut last = last_written.lock().unwrap_or_else(PoisonError::into_inner);
+            if revision < *last {
+                return;
+            }
+            let Ok(bytes) = serde_json::to_vec(&stored) else {
+                return;
+            };
+            let Ok(path) = confined_write_path(&dir, Path::new(STATE_FILE)) else {
+                return;
+            };
+            if atomic_write(&path, &bytes).is_ok() {
+                *last = revision;
+            }
+        });
     }
 
     #[must_use]
@@ -596,6 +869,10 @@ impl AnticheatService {
             state.pending_alerts.push(alert);
             alerted = true;
         }
+        drop(state);
+        if !checks.is_empty() {
+            self.persist_state_async();
+        }
         Ok(ViolationOutcome {
             player: player.0,
             vl,
@@ -614,7 +891,10 @@ impl AnticheatService {
             state.alerts_enabled = enabled;
             state.revision = state.revision.saturating_add(1);
         }
-        state.alerts_enabled
+        let current = state.alerts_enabled;
+        drop(state);
+        self.persist_state_async();
+        current
     }
 
     #[must_use]
@@ -633,6 +913,10 @@ impl AnticheatService {
         let alerts = std::mem::take(&mut state.pending_alerts);
         if !alerts.is_empty() {
             state.revision = state.revision.saturating_add(1);
+        }
+        drop(state);
+        if !alerts.is_empty() {
+            self.persist_state_async();
         }
         alerts
     }
@@ -680,6 +964,10 @@ impl AnticheatService {
             state.total_decays = state.total_decays.saturating_add(decay);
             state.revision = state.revision.saturating_add(1);
         }
+        drop(state);
+        if decay > 0 {
+            self.persist_state_async();
+        }
         decay as u32
     }
 
@@ -687,10 +975,408 @@ impl AnticheatService {
     pub fn reset_player(&self, player: PlayerId) -> bool {
         let mut state = self.lock();
         let removed = state.players.remove(&player).is_some();
+        state.activity.remove(&player);
         if removed {
             state.revision = state.revision.saturating_add(1);
         }
+        drop(state);
+        if removed {
+            self.persist_state_async();
+        }
         removed
+    }
+
+    /// Records an audit entry and performs the progressive or manual staff action.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_action(
+        &self,
+        server: &mut dyn ServerContext,
+        player: PlayerId,
+        name: &str,
+        action: ProgressiveAction,
+        vl: u32,
+        checks: &[CheckKind],
+        timestamp_ms: u64,
+        manual: bool,
+        reason: Option<String>,
+    ) {
+        let entry = AuditEntry {
+            timestamp_ms,
+            player: player.0,
+            name: name.to_owned(),
+            action,
+            vl,
+            checks: checks.to_vec(),
+            manual,
+            reason: reason.clone(),
+        };
+        {
+            let mut state = self.lock();
+            if state.audit_log.len() >= MAX_AUDIT_ENTRIES {
+                state.audit_log.remove(0);
+            }
+            state.audit_log.push(entry);
+            state.revision = state.revision.saturating_add(1);
+        }
+        self.persist_state_async();
+        let detail = reason.unwrap_or_else(|| {
+            if checks.is_empty() {
+                format!("VL={vl}")
+            } else {
+                let names: Vec<&str> = checks.iter().map(|check| check.as_str()).collect();
+                format!("checks={} VL={vl}", names.join("+"))
+            }
+        });
+        match action {
+            ProgressiveAction::Warn => {
+                let text = Component::text(format!("[Anticheat] Warning: {detail}"));
+                let _ = server.with_player(player, &mut |p| p.send_component(&text));
+            }
+            ProgressiveAction::Kick => {
+                let text = Component::text(format!("[Anticheat] Kicked: {detail}"));
+                let _ = server.with_player(player, &mut |p| p.kick(&text));
+            }
+            ProgressiveAction::Ban => {
+                let ban = BanEntry {
+                    target: name.to_owned(),
+                    reason: Some(detail.clone()),
+                    created_epoch_secs: timestamp_ms / 1_000,
+                    expires_epoch_secs: None,
+                    source: PLUGIN_NAME.to_owned(),
+                };
+                server.ban_list_mut().add_ban(ban);
+                let text = Component::text(format!("[Anticheat] Banned: {detail}"));
+                let _ = server.with_player(player, &mut |p| p.kick(&text));
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn audit_log(&self) -> Vec<AuditEntry> {
+        self.lock().audit_log.clone()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_audit_only(
+        &self,
+        player: PlayerId,
+        name: &str,
+        action: ProgressiveAction,
+        vl: u32,
+        checks: &[CheckKind],
+        timestamp_ms: u64,
+        manual: bool,
+        reason: Option<String>,
+    ) -> AuditEntry {
+        let entry = AuditEntry {
+            timestamp_ms,
+            player: player.0,
+            name: name.to_owned(),
+            action,
+            vl,
+            checks: checks.to_vec(),
+            manual,
+            reason,
+        };
+        let mut state = self.lock();
+        if state.audit_log.len() >= MAX_AUDIT_ENTRIES {
+            state.audit_log.remove(0);
+        }
+        state.audit_log.push(entry.clone());
+        state.revision = state.revision.saturating_add(1);
+        drop(state);
+        self.persist_state_async();
+        entry
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn notify_staff(
+        &self,
+        server: &mut dyn ServerContext,
+        player: PlayerId,
+        name: &str,
+        checks: &[CheckKind],
+        vl: u32,
+        alerted: bool,
+        _timestamp_ms: u64,
+    ) {
+        if !alerted {
+            return;
+        }
+        let check_names: Vec<&str> = checks.iter().map(|check| check.as_str()).collect();
+        let text = Component::text(format!(
+            "[Anticheat] {name} failed {} (VL={vl})",
+            check_names.join("+")
+        ));
+        let ids = server.online_player_ids();
+        for id in ids {
+            if id == player {
+                continue;
+            }
+            if server.permissions().has_permission(id, STAFF_PERMISSION) {
+                let _ = server.with_player(id, &mut |staff| staff.send_component(&text));
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn observe_movement_enforced(
+        &self,
+        server: &mut dyn ServerContext,
+        player: PlayerId,
+        name: &str,
+        observation: &MovementObservation,
+        now_ms: u64,
+    ) -> Result<ViolationOutcome, AnticheatError> {
+        let outcome = self.observe_movement(player, name, observation, now_ms)?;
+        if !outcome.checks.is_empty() {
+            self.notify_staff(
+                server,
+                player,
+                name,
+                &outcome.checks,
+                outcome.vl,
+                outcome.alerted,
+                now_ms,
+            );
+        }
+        if let Some(action) = outcome.action {
+            self.apply_action(
+                server,
+                player,
+                name,
+                action,
+                outcome.vl,
+                &outcome.checks,
+                now_ms,
+                false,
+                None,
+            );
+        }
+        Ok(outcome)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn observe_combat_enforced(
+        &self,
+        server: &mut dyn ServerContext,
+        player: PlayerId,
+        name: &str,
+        observation: &CombatObservation,
+        now_ms: u64,
+    ) -> Result<ViolationOutcome, AnticheatError> {
+        let outcome = self.observe_combat(player, name, observation, now_ms)?;
+        if !outcome.checks.is_empty() {
+            self.notify_staff(
+                server,
+                player,
+                name,
+                &outcome.checks,
+                outcome.vl,
+                outcome.alerted,
+                now_ms,
+            );
+        }
+        if let Some(action) = outcome.action {
+            self.apply_action(
+                server,
+                player,
+                name,
+                action,
+                outcome.vl,
+                &outcome.checks,
+                now_ms,
+                false,
+                None,
+            );
+        }
+        Ok(outcome)
+    }
+
+    pub fn hook_player_move_at(
+        &self,
+        server: &mut dyn ServerContext,
+        player: PlayerId,
+        from: &Location,
+        to: &Location,
+        now_ms: u64,
+    ) -> Result<Option<ViolationOutcome>, AnticheatError> {
+        let mut player_info: Option<(String, bool)> = None;
+        let _ = server.with_player(player, &mut |p| {
+            let exempt = matches!(p.game_mode(), GameMode::Creative | GameMode::Spectator)
+                || p.allow_flight();
+            player_info = Some((p.name().to_owned(), exempt));
+        });
+        let Some((name, exempt)) = player_info else {
+            return Ok(None);
+        };
+        let dx = to.x - from.x;
+        let dz = to.z - from.z;
+        let horizontal_distance = (dx * dx + dz * dz).sqrt();
+        let (delta_ms, packets) = {
+            let mut state = self.lock();
+            let entry = state.activity.entry(player).or_default();
+            if now_ms.saturating_sub(entry.window_start_ms) >= 1_000 || entry.window_start_ms == 0 {
+                entry.window_start_ms = now_ms;
+                entry.move_packets = 0;
+                entry.attack_clicks = 0;
+            }
+            let delta = entry
+                .last_move_ms
+                .map(|last| now_ms.saturating_sub(last))
+                .unwrap_or(0);
+            entry.last_move_ms = Some(now_ms);
+            entry.move_packets = entry.move_packets.saturating_add(1);
+            (delta, entry.move_packets)
+        };
+        let observation = MovementObservation {
+            horizontal_distance,
+            delta_ms,
+            airborne_ticks: 0,
+            fall_distance: 0.0,
+            client_on_ground: true,
+            packets,
+            window_ms: 1_000,
+            timer_packets: packets,
+            timer_window_ms: 1_000,
+            exempt,
+        };
+        self.observe_movement_enforced(server, player, &name, &observation, now_ms)
+            .map(Some)
+    }
+
+    pub fn hook_attack_at(
+        &self,
+        server: &mut dyn ServerContext,
+        player: PlayerId,
+        target: BlockPos,
+        now_ms: u64,
+    ) -> Result<Option<ViolationOutcome>, AnticheatError> {
+        let mut info: Option<(String, Location, bool)> = None;
+        let _ = server.with_player(player, &mut |p| {
+            let exempt = matches!(p.game_mode(), GameMode::Creative | GameMode::Spectator);
+            info = Some((p.name().to_owned(), p.location(), exempt));
+        });
+        let Some((name, location, exempt)) = info else {
+            return Ok(None);
+        };
+        let clicks = {
+            let mut state = self.lock();
+            let entry = state.activity.entry(player).or_default();
+            if now_ms.saturating_sub(entry.window_start_ms) >= 1_000 || entry.window_start_ms == 0 {
+                entry.window_start_ms = now_ms;
+                entry.move_packets = 0;
+                entry.attack_clicks = 0;
+            }
+            entry.attack_clicks = entry.attack_clicks.saturating_add(1);
+            entry.attack_clicks
+        };
+        let target_x = f64::from(target.x) + 0.5;
+        let target_y = f64::from(target.y) + 0.5;
+        let target_z = f64::from(target.z) + 0.5;
+        let eye = location;
+        let dx = target_x - eye.x;
+        let dy = target_y - (eye.y + 1.62);
+        let dz = target_z - eye.z;
+        let distance = (dx * dx + dy * dy + dz * dz).sqrt();
+        let yaw = f64::from(eye.yaw).to_radians();
+        let pitch = f64::from(eye.pitch).to_radians();
+        let look_x = -yaw.sin() * pitch.cos();
+        let look_y = -pitch.sin();
+        let look_z = yaw.cos() * pitch.cos();
+        let norm = distance.max(0.0001);
+        let dot = ((dx * look_x + dy * look_y + dz * look_z) / norm).clamp(-1.0, 1.0);
+        let angle_deg = dot.acos().to_degrees();
+        let observation = CombatObservation {
+            distance,
+            angle_deg,
+            clicks,
+            window_ms: 1_000,
+            exempt,
+        };
+        self.observe_combat_enforced(server, player, &name, &observation, now_ms)
+            .map(Some)
+    }
+
+    pub fn clear_activity(&self, player: PlayerId) {
+        self.lock().activity.remove(&player);
+    }
+
+    pub fn hook_packet_at(
+        &self,
+        server: &mut dyn ServerContext,
+        player: PlayerId,
+        now_ms: u64,
+    ) -> Result<Option<ViolationOutcome>, AnticheatError> {
+        let mut info: Option<(String, bool)> = None;
+        let _ = server.with_player(player, &mut |p| {
+            let exempt = matches!(p.game_mode(), GameMode::Creative | GameMode::Spectator);
+            info = Some((p.name().to_owned(), exempt));
+        });
+        let Some((name, exempt)) = info else {
+            return Ok(None);
+        };
+        let packets = {
+            let mut state = self.lock();
+            let entry = state.activity.entry(player).or_default();
+            if now_ms.saturating_sub(entry.window_start_ms) >= 1_000 || entry.window_start_ms == 0 {
+                entry.window_start_ms = now_ms;
+                entry.move_packets = 0;
+                entry.attack_clicks = 0;
+            }
+            entry.move_packets = entry.move_packets.saturating_add(1);
+            entry.move_packets
+        };
+        let observation = MovementObservation {
+            horizontal_distance: 0.0,
+            delta_ms: 0,
+            airborne_ticks: 0,
+            fall_distance: 0.0,
+            client_on_ground: true,
+            packets,
+            window_ms: 1_000,
+            timer_packets: 0,
+            timer_window_ms: 0,
+            exempt,
+        };
+        self.observe_movement_enforced(server, player, &name, &observation, now_ms)
+            .map(Some)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_manual_action(
+        &self,
+        server: &mut dyn ServerContext,
+        player: PlayerId,
+        name: &str,
+        action: ProgressiveAction,
+        reason: Option<String>,
+        now_ms: u64,
+    ) {
+        let _ = self.record_audit_only(player, name, action, 0, &[], now_ms, true, reason.clone());
+        let detail = reason.unwrap_or_else(|| "manual staff action".to_owned());
+        match action {
+            ProgressiveAction::Warn => {
+                let text = Component::text(format!("[Anticheat] Warning: {detail}"));
+                let _ = server.with_player(player, &mut |p| p.send_component(&text));
+            }
+            ProgressiveAction::Kick => {
+                let text = Component::text(format!("[Anticheat] Kicked: {detail}"));
+                let _ = server.with_player(player, &mut |p| p.kick(&text));
+            }
+            ProgressiveAction::Ban => {
+                let ban = BanEntry {
+                    target: name.to_owned(),
+                    reason: Some(detail.clone()),
+                    created_epoch_secs: now_ms / 1_000,
+                    expires_epoch_secs: None,
+                    source: PLUGIN_NAME.to_owned(),
+                };
+                server.ban_list_mut().add_ban(ban);
+                let text = Component::text(format!("[Anticheat] Banned: {detail}"));
+                let _ = server.with_player(player, &mut |p| p.kick(&text));
+            }
+        }
     }
 
     #[must_use]
@@ -729,6 +1415,7 @@ impl AnticheatService {
             bans_issued: state.bans_issued,
             alerts_enabled: state.alerts_enabled,
             pending_alerts: state.pending_alerts.len(),
+            audit_entries: state.audit_log.len(),
             revision: state.revision,
         }
     }
@@ -765,6 +1452,7 @@ impl AnticheatService {
                 PanelWidget::metric("kicks_issued", snapshot.kicks_issued as f64),
                 PanelWidget::metric("bans_issued", snapshot.bans_issued as f64),
                 PanelWidget::metric("pending_alerts", snapshot.pending_alerts as f64),
+                PanelWidget::metric("audit_entries", snapshot.audit_entries as f64),
                 PanelWidget::log(lines),
             ])
     }
@@ -841,10 +1529,26 @@ fn handle_ac_command(
     sink: &mut dyn sunrise_plugin_sdk::actor::MessageSink,
 ) -> CommandResult {
     let Some(sub) = ctx.args.first().map(String::as_str) else {
-        let usage = format!("{AC_PREFIX} Usage: /ac <status|vl|reset|alerts|alerts-list|export>");
+        let usage = format!(
+            "{AC_PREFIX} Usage: /ac <status|vl|reset|alerts|alerts-list|takealerts|warn|kick|ban|audit|reload|export>"
+        );
         sink.send_message(&usage);
         return CommandResult::Usage(usage);
     };
+    let staff_only = matches!(
+        sub,
+        "status" | "vl" | "alerts-list" | "alertslist" | "audit"
+    );
+    let required = if staff_only {
+        STAFF_PERMISSION
+    } else {
+        ADMIN_PERMISSION
+    };
+    if !ctx.actor.has_permission(server.permissions(), required) {
+        let message = format!("{AC_PREFIX} You do not have permission to use /ac {sub}.");
+        sink.send_message(&message);
+        return CommandResult::Denied(message);
+    }
     match sub {
         "status" => {
             let snapshot = service.panel_snapshot();
@@ -951,6 +1655,103 @@ fn handle_ac_command(
             sink.send_message(&message);
             CommandResult::Ok(Some(message))
         }
+        "warn" | "kick" | "ban" => {
+            let Some(raw) = ctx.args.get(1) else {
+                let usage = format!("{AC_PREFIX} Usage: /ac {sub} <player> [reason]");
+                sink.send_message(&usage);
+                return CommandResult::Usage(usage);
+            };
+            let Some(target) = resolve_player(server, raw) else {
+                let message = format!("{AC_PREFIX} Player '{raw}' was not found.");
+                sink.send_message(&message);
+                return CommandResult::Error(message);
+            };
+            let target_name = server
+                .offline_player(target)
+                .and_then(|player| player.name().map(str::to_owned))
+                .unwrap_or_else(|| raw.clone());
+            let reason_raw = ctx
+                .args
+                .iter()
+                .skip(2)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(" ");
+            let reason = if reason_raw.trim().is_empty() {
+                None
+            } else {
+                Some(reason_raw.trim().to_owned())
+            };
+            let action = match sub {
+                "warn" => ProgressiveAction::Warn,
+                "kick" => ProgressiveAction::Kick,
+                _ => ProgressiveAction::Ban,
+            };
+            service.apply_manual_action(
+                server,
+                target,
+                &target_name,
+                action,
+                reason,
+                current_millis(),
+            );
+            let message = format!(
+                "{AC_PREFIX} Applied {} to {} (audited).",
+                action.as_str(),
+                target_name
+            );
+            sink.send_message(&message);
+            CommandResult::Ok(Some(message))
+        }
+        "audit" => {
+            let limit = ctx
+                .args
+                .get(1)
+                .and_then(|raw| raw.parse::<usize>().ok())
+                .unwrap_or(20)
+                .clamp(1, MAX_AUDIT_ENTRIES);
+            let entries = service.audit_log();
+            let start = entries.len().saturating_sub(limit);
+            let message = if entries.is_empty() {
+                format!("{AC_PREFIX} No audited actions.")
+            } else {
+                let lines: Vec<String> = entries[start..]
+                    .iter()
+                    .map(|entry| {
+                        format!(
+                            "{} {} action={} vl={} manual={} reason={}",
+                            entry.timestamp_ms,
+                            entry.name,
+                            entry.action.as_str(),
+                            entry.vl,
+                            entry.manual,
+                            entry.reason.as_deref().unwrap_or("none")
+                        )
+                    })
+                    .collect();
+                format!("{AC_PREFIX} Audit: {}", lines.join(" | "))
+            };
+            sink.send_message(&message);
+            CommandResult::Ok(Some(message))
+        }
+        "reload" => {
+            let store = ScopedConfigStore::new(server.config(), PLUGIN_NAME);
+            match service.reload_config(&store) {
+                Ok(config) => {
+                    let message = format!(
+                        "{AC_PREFIX} Reloaded {CONFIG_PATH} (warn_at={}, kick_at={}, ban_at={})",
+                        config.warn_at, config.kick_at, config.ban_at
+                    );
+                    sink.send_message(&message);
+                    CommandResult::Ok(Some(message))
+                }
+                Err(err) => {
+                    let message = format!("{AC_PREFIX} Reload failed: {err}");
+                    sink.send_message(&message);
+                    CommandResult::Error(message)
+                }
+            }
+        }
         "export" => {
             let json = service.panel_snapshot_json();
             let message = format!(
@@ -968,45 +1769,142 @@ fn handle_ac_command(
     }
 }
 
+fn register_events(ctx: &mut PluginContext<'_>, service: Arc<AnticheatService>) {
+    let move_service = Arc::clone(&service);
+    ctx.subscribe::<PlayerMoveEvent>(EventPriority::Normal, move |event, server| {
+        if event.cancelled {
+            return;
+        }
+        let _ = move_service.hook_player_move_at(
+            server,
+            event.player,
+            &event.from,
+            &event.to,
+            current_millis(),
+        );
+    });
+    let packet_service = Arc::clone(&service);
+    ctx.subscribe::<sunrise_plugin_sdk::events::player::PluginMessageEvent>(
+        EventPriority::Normal,
+        move |event, server| {
+            let _ = packet_service.hook_packet_at(server, event.player, current_millis());
+        },
+    );
+    let attack_service = Arc::clone(&service);
+    ctx.subscribe::<EntityDamageByEntityEvent>(EventPriority::Normal, move |event, server| {
+        if event.cancelled {
+            return;
+        }
+        if let Some(attacker) = server.player_by_entity(event.damager_id) {
+            let _ = attack_service.hook_attack_at(server, attacker, event.pos, current_millis());
+        }
+    });
+    let quit_service = Arc::clone(&service);
+    ctx.subscribe::<PlayerQuitEvent>(EventPriority::Normal, move |event, _server| {
+        quit_service.clear_activity(event.player);
+    });
+}
+
 impl Plugin for SunriseAnticheatPlugin {
     fn meta(&self) -> &PluginMeta {
         &self.meta
     }
 
     fn on_enable(&mut self, ctx: &mut PluginContext<'_>) -> SdkResult<()> {
+        let config_result = {
+            let store = ctx.config();
+            let loaded = load_config(&store);
+            if !store.exists(CONFIG_PATH) {
+                let config = AnticheatConfig::default();
+                save_config(&store, &config)?;
+                Ok(config)
+            } else {
+                loaded
+            }
+        };
+        match config_result {
+            Ok(config) => {
+                if let Err(err) = self.service.set_config(config) {
+                    ctx.logger().warn(
+                        PLUGIN_NAME,
+                        &format!("failed to apply config, using defaults: {err}"),
+                    );
+                }
+            }
+            Err(err) => ctx.logger().warn(
+                PLUGIN_NAME,
+                &format!("failed to load config, using defaults: {err}"),
+            ),
+        }
+        self.service.set_data_dir(ctx.data_dir());
+        if let Err(err) = self.service.load_state() {
+            ctx.logger()
+                .warn(PLUGIN_NAME, &format!("failed to load state: {err}"));
+        }
         let service = Arc::clone(&self.service);
         ctx.register_command(
             CommandSpec::new("ac")
                 .alias("anticheat")
-                .permission(ADMIN_PERMISSION)
                 .description("Inspect and manage anticheat violations")
-                .usage("/ac <status|vl|reset|alerts|alerts-list|takealerts|export>")
-                .subcommand(CommandSpec::new("status"))
-                .subcommand(CommandSpec::new("vl").arg(ArgSpec::required("player")))
-                .subcommand(CommandSpec::new("reset").arg(ArgSpec::required("player")))
-                .subcommand(CommandSpec::new("alerts").arg(ArgSpec::optional("toggle")))
-                .subcommand(CommandSpec::new("alerts-list"))
-                .subcommand(CommandSpec::new("takealerts"))
-                .subcommand(CommandSpec::new("export")),
+                .usage("/ac <status|vl|reset|alerts|alerts-list|takealerts|warn|kick|ban|audit|reload|export>")
+                .subcommand(CommandSpec::new("status").permission(STAFF_PERMISSION))
+                .subcommand(CommandSpec::new("vl").permission(STAFF_PERMISSION).arg(ArgSpec::required("player")))
+                .subcommand(CommandSpec::new("reset").permission(ADMIN_PERMISSION).arg(ArgSpec::required("player")))
+                .subcommand(CommandSpec::new("alerts").permission(ADMIN_PERMISSION).arg(ArgSpec::optional("toggle")))
+                .subcommand(CommandSpec::new("alerts-list").permission(STAFF_PERMISSION))
+                .subcommand(CommandSpec::new("takealerts").permission(ADMIN_PERMISSION))
+                .subcommand(
+                    CommandSpec::new("warn").permission(ADMIN_PERMISSION)
+                        .arg(ArgSpec::required("player"))
+                        .arg(ArgSpec::optional("reason")),
+                )
+                .subcommand(
+                    CommandSpec::new("kick").permission(ADMIN_PERMISSION)
+                        .arg(ArgSpec::required("player"))
+                        .arg(ArgSpec::optional("reason")),
+                )
+                .subcommand(
+                    CommandSpec::new("ban").permission(ADMIN_PERMISSION)
+                        .arg(ArgSpec::required("player"))
+                        .arg(ArgSpec::optional("reason")),
+                )
+                .subcommand(CommandSpec::new("audit").permission(STAFF_PERMISSION).arg(ArgSpec::optional("limit")))
+                .subcommand(CommandSpec::new("reload").permission(ADMIN_PERMISSION))
+                .subcommand(CommandSpec::new("export").permission(ADMIN_PERMISSION)),
             Box::new(move |command_ctx, server, sink| {
                 handle_ac_command(&service, command_ctx, server, sink)
             }),
         )?;
+        register_events(ctx, Arc::clone(&self.service));
         ctx.register_service(Arc::clone(&self.service))?;
         ctx.logger().info(PLUGIN_NAME, "enabled");
         Ok(())
     }
 
     fn on_disable(&mut self, ctx: &mut PluginContext<'_>) -> SdkResult<()> {
+        let persist_result = {
+            let store = ctx.config();
+            self.service.persist_config(&store)
+        };
+        if let Err(err) = persist_result {
+            ctx.logger()
+                .warn(PLUGIN_NAME, &format!("failed to persist config: {err}"));
+        }
+        if let Err(err) = self.service.persist_state() {
+            ctx.logger()
+                .warn(PLUGIN_NAME, &format!("failed to persist state: {err}"));
+        }
         ctx.logger().info(PLUGIN_NAME, "disabled");
         Ok(())
     }
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
 
+    use sunrise_plugin_sdk::identity::WorldId;
     use sunrise_plugin_sdk::live_host::LiveServerHost;
     use sunrise_plugin_sdk::manager::{PluginManager, PluginState};
 
@@ -1248,6 +2146,208 @@ mod tests {
         );
     }
 
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "sunrise-anticheat-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn crash_restart_restores_violations_alerts_and_audit() {
+        use sunrise_plugin_sdk::player::MockPlayer;
+        use sunrise_plugin_sdk::spatial::Location;
+
+        let dir = temp_dir("restart");
+        let service = AnticheatService::new();
+        service.set_data_dir(dir.clone());
+        service.set_alerts(false);
+        ok(service.record_violations(player(1), "Steve", &[CheckKind::Reach], 100));
+        let mut host = LiveServerHost::new();
+        let world = ok(WorldId::new("overworld"));
+        host.server_mut().add_player(MockPlayer::new(
+            player(1),
+            "Steve",
+            Location::at(world, 0.0, 64.0, 0.0),
+        ));
+        service.apply_action(
+            &mut host,
+            player(1),
+            "Steve",
+            ProgressiveAction::Warn,
+            5,
+            &[CheckKind::Reach],
+            200,
+            true,
+            Some("test".to_owned()),
+        );
+        service.persist_state().expect("persist");
+
+        let restarted = AnticheatService::new();
+        restarted.set_data_dir(dir.clone());
+        assert!(ok(restarted.load_state()));
+        assert!(!restarted.alerts_enabled());
+        let status = ok(restarted.player_status(player(1)).ok_or("missing status"));
+        assert_eq!(status.vl, 2);
+        assert_eq!(restarted.audit_log().len(), 1);
+        assert_eq!(restarted.audit_log()[0].reason.as_deref(), Some("test"));
+        assert_eq!(restarted.panel_snapshot().total_violations, 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn movement_packet_and_attack_hooks_record_violations() {
+        use sunrise_plugin_sdk::player::MockPlayer;
+        use sunrise_plugin_sdk::spatial::Location;
+
+        let mut host = LiveServerHost::new();
+        let world = ok(WorldId::new("overworld"));
+        host.server_mut().add_player(MockPlayer::new(
+            player(1),
+            "Steve",
+            Location::at(world.clone(), 0.0, 64.0, 0.0),
+        ));
+        let service = AnticheatService::new();
+        let from = Location::at(world.clone(), 0.0, 64.0, 0.0);
+        let to = Location::at(world.clone(), 20.0, 64.0, 0.0);
+        let first = ok(service.hook_player_move_at(&mut host, player(1), &from, &to, 1_000))
+            .expect("first move");
+        assert!(first.checks.is_empty());
+        let speed = ok(service.hook_player_move_at(&mut host, player(1), &from, &to, 1_050))
+            .expect("second move");
+        assert!(speed.checks.contains(&CheckKind::Speed));
+        assert!(speed.alerted);
+
+        host.server_mut().add_player(MockPlayer::new(
+            player(2),
+            "Alex",
+            Location::at(world.clone(), 0.0, 64.0, 0.0),
+        ));
+        let mut flood = None;
+        for _ in 0..81 {
+            flood = Some(ok(service.hook_packet_at(&mut host, player(2), 2_000)));
+        }
+        let flood = flood.expect("flood result").expect("flood outcome");
+        assert!(flood.checks.contains(&CheckKind::PacketFlood));
+
+        host.server_mut().add_player(MockPlayer::new(
+            player(3),
+            "Dana",
+            Location::at(world, 0.0, 64.0, 0.0),
+        ));
+        let attack =
+            ok(service.hook_attack_at(&mut host, player(3), BlockPos::new(10, 64, 0), 3_000))
+                .expect("attack outcome");
+        assert!(attack.checks.contains(&CheckKind::Reach));
+    }
+
+    #[test]
+    fn progressive_enforcement_and_manual_actions_are_audited() {
+        use sunrise_plugin_sdk::player::MockPlayer;
+        use sunrise_plugin_sdk::spatial::Location;
+
+        let mut host = LiveServerHost::new();
+        let world = ok(WorldId::new("overworld"));
+        let steve = player(1);
+        let alex = player(2);
+        host.server_mut().add_player(MockPlayer::new(
+            steve,
+            "Steve",
+            Location::at(world.clone(), 0.0, 64.0, 0.0),
+        ));
+        host.server_mut().add_player(MockPlayer::new(
+            alex,
+            "Alex",
+            Location::at(world, 0.0, 64.0, 0.0),
+        ));
+        let service = AnticheatService::new();
+        let config = AnticheatConfig {
+            warn_at: 1,
+            kick_at: 100,
+            ban_at: 200,
+            ..AnticheatConfig::default()
+        };
+        ok(service.set_config(config));
+        let observation = MovementObservation {
+            horizontal_distance: 50.0,
+            delta_ms: 1_000,
+            airborne_ticks: 0,
+            fall_distance: 0.0,
+            client_on_ground: true,
+            packets: 1,
+            window_ms: 0,
+            timer_packets: 0,
+            timer_window_ms: 0,
+            exempt: false,
+        };
+        let outcome =
+            ok(service.observe_movement_enforced(&mut host, steve, "Steve", &observation, 1_000));
+        assert_eq!(outcome.action, Some(ProgressiveAction::Warn));
+        let steve_view = ok(host.server().mock_player(steve).ok_or("missing"));
+        assert!(
+            steve_view
+                .sent_components()
+                .iter()
+                .any(|c| c.to_plain_text().contains("Warning"))
+        );
+        assert_eq!(service.audit_log().len(), 1);
+        assert!(!service.audit_log()[0].manual);
+
+        service.apply_manual_action(
+            &mut host,
+            alex,
+            "Alex",
+            ProgressiveAction::Kick,
+            Some("test kick".to_owned()),
+            2_000,
+        );
+        let alex_view = ok(host.server().mock_player(alex).ok_or("missing"));
+        assert!(alex_view.kick_reason().is_some());
+        service.apply_manual_action(
+            &mut host,
+            alex,
+            "Alex",
+            ProgressiveAction::Ban,
+            Some("test ban".to_owned()),
+            3_000,
+        );
+        assert!(host.ban_list().get_ban("Alex").is_some());
+        let audit = service.audit_log();
+        assert_eq!(audit.len(), 3);
+        assert!(audit[1].manual && audit[2].manual);
+        assert_eq!(audit[2].action, ProgressiveAction::Ban);
+    }
+
+    #[test]
+    fn config_round_trip_and_validation() {
+        use sunrise_plugin_sdk::config::MemoryConfigStore;
+
+        let store = MemoryConfigStore::new();
+        let config = AnticheatConfig {
+            max_reach: 4.5,
+            warn_at: 2,
+            kick_at: 4,
+            ban_at: 8,
+            ..AnticheatConfig::default()
+        };
+        ok(save_config(&store, &config));
+        assert_eq!(ok(load_config(&store)), config);
+        ok(store.save_raw(CONFIG_PATH, "warn_at = 10\nkick_at = 5\nban_at = 20"));
+        assert!(load_config(&store).is_err());
+        let invalid = AnticheatConfig {
+            ban_at: 3,
+            ..AnticheatConfig::default()
+        };
+        assert!(save_config(&store, &invalid).is_err());
+    }
+
     #[test]
     fn snapshot_json_and_lifecycle() {
         let service = AnticheatService::new();
@@ -1267,7 +2367,9 @@ mod tests {
         let descriptor = format!("{:?}", service.panel_descriptor());
         assert!(!descriptor.contains("SecretPlayerName"));
 
+        let dir = temp_dir("lifecycle");
         let mut host = LiveServerHost::new();
+        host.server_mut().set_data_dir(dir.clone());
         let mut manager = PluginManager::new();
         assert!(
             manager
@@ -1277,5 +2379,6 @@ mod tests {
         assert!(manager.enable_plugin(PLUGIN_NAME, &mut host).is_ok());
         assert_eq!(manager.state(PLUGIN_NAME), Some(&PluginState::Enabled));
         assert!(manager.disable_plugin(PLUGIN_NAME, &mut host).is_ok());
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

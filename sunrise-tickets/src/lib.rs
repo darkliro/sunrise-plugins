@@ -4,27 +4,94 @@
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::fmt;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use sunrise_plugin_sdk::admin_panel::{PanelDescriptor, PanelWidget};
 use sunrise_plugin_sdk::brigadier::ArgumentType;
 use sunrise_plugin_sdk::command::{ArgSpec, CommandContext, CommandSpec};
 use sunrise_plugin_sdk::component::Component;
-use sunrise_plugin_sdk::error::SdkResult;
+use sunrise_plugin_sdk::config::{ConfigStore, ScopedConfigStore};
+use sunrise_plugin_sdk::error::{SdkError, SdkResult};
 use sunrise_plugin_sdk::identity::PlayerId;
 use sunrise_plugin_sdk::plugin::{ApiVersion, CommandResult, PluginMeta};
 use sunrise_plugin_sdk::prelude::{Plugin, PluginContext, ServerContext};
 
+mod storage;
+use crate::storage::{atomic_write, confined_read_path, confined_write_path};
+
 pub const PLUGIN_NAME: &str = "sunrise-tickets";
 pub const TICKET_PREFIX: &str = "[Tickets]";
 pub const STAFF_PERMISSION: &str = "sunrise.tickets.staff";
+pub const CONFIG_PATH: &str = "tickets.toml";
+pub const STATE_FILE: &str = "tickets-state.json";
+const STATE_VERSION: u32 = 1;
+pub const DEFAULT_PAGE_SIZE: usize = 10;
+pub const MAX_PAGE_SIZE: usize = 50;
+pub const DEFAULT_COOLDOWN_MS: u64 = 3_000;
 pub const MAX_TICKETS: usize = 10_000;
 pub const MAX_OPEN_PER_PLAYER: usize = 5;
 pub const MAX_SUBJECT_LEN: usize = 64;
 pub const MAX_BODY_LEN: usize = 512;
 pub const MAX_COMMENT_LEN: usize = 256;
 pub const MAX_COMMENTS_PER_TICKET: usize = 50;
+
+fn current_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TicketsConfig {
+    pub cooldown_ms: u64,
+    pub comment_cooldown_ms: u64,
+    pub page_size: usize,
+    pub notify_staff: bool,
+    pub notify_owner: bool,
+}
+
+impl Default for TicketsConfig {
+    fn default() -> Self {
+        Self {
+            cooldown_ms: DEFAULT_COOLDOWN_MS,
+            comment_cooldown_ms: DEFAULT_COOLDOWN_MS,
+            page_size: DEFAULT_PAGE_SIZE,
+            notify_staff: true,
+            notify_owner: true,
+        }
+    }
+}
+
+impl TicketsConfig {
+    #[must_use]
+    pub fn normalized(mut self) -> Self {
+        self.cooldown_ms = self.cooldown_ms.clamp(0, 600_000);
+        self.comment_cooldown_ms = self.comment_cooldown_ms.clamp(0, 600_000);
+        self.page_size = self.page_size.clamp(1, MAX_PAGE_SIZE);
+        self
+    }
+}
+
+pub fn load_config(store: &dyn ConfigStore) -> SdkResult<TicketsConfig> {
+    match store.load_raw(CONFIG_PATH)? {
+        Some(raw) => toml::from_str::<TicketsConfig>(&raw)
+            .map(TicketsConfig::normalized)
+            .map_err(|err| SdkError::ConfigError(format!("invalid {CONFIG_PATH}: {err}"))),
+        None => Ok(TicketsConfig::default().normalized()),
+    }
+}
+
+pub fn save_config(store: &dyn ConfigStore, config: &TicketsConfig) -> SdkResult<()> {
+    let normalized = config.clone().normalized();
+    let raw = toml::to_string(&normalized)
+        .map_err(|err| SdkError::ConfigError(format!("failed to render {CONFIG_PATH}: {err}")))?;
+    store.save_raw(CONFIG_PATH, &raw)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -121,6 +188,7 @@ pub enum TicketError {
     AlreadyClosed,
     NotClosed,
     AlreadyClaimed,
+    CooldownActive,
 }
 
 impl fmt::Display for TicketError {
@@ -141,6 +209,7 @@ impl fmt::Display for TicketError {
             Self::AlreadyClaimed => {
                 f.write_str("ticket is already claimed by another staff member")
             }
+            Self::CooldownActive => f.write_str("ticket cooldown is still active"),
         }
     }
 }
@@ -177,7 +246,7 @@ fn clean_actor_name(name: &str) -> String {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TicketComment {
     pub author: u128,
     pub author_name: String,
@@ -212,6 +281,43 @@ pub struct TicketSummary {
     pub assignee_name: Option<String>,
     pub comment_count: usize,
     pub reopen_count: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct TicketPage {
+    pub tickets: Vec<TicketSummary>,
+    pub page: usize,
+    pub pages: usize,
+    pub page_size: usize,
+    pub total: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct StoredTicket {
+    id: u64,
+    subject: String,
+    body: String,
+    opener: PlayerId,
+    opener_name: String,
+    status: TicketStatus,
+    priority: Priority,
+    assignee: Option<PlayerId>,
+    assignee_name: Option<String>,
+    closed_by: Option<String>,
+    comments: Vec<TicketComment>,
+    reopen_count: u32,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct StoredState {
+    #[serde(default)]
+    version: u32,
+    #[serde(default)]
+    tickets: Vec<StoredTicket>,
+    #[serde(default)]
+    next_id: u64,
+    #[serde(default)]
+    total_comments: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -281,13 +387,19 @@ impl TicketRecord {
 
 struct TicketState {
     tickets: BTreeMap<u64, TicketRecord>,
+    config: TicketsConfig,
     next_id: u64,
     total_comments: u64,
     revision: u64,
+    last_create_ms: BTreeMap<PlayerId, u64>,
+    last_comment_ms: BTreeMap<PlayerId, u64>,
 }
 
 pub struct TicketService {
     state: Mutex<TicketState>,
+    data_dir: Mutex<Option<PathBuf>>,
+    write_lock: Arc<Mutex<()>>,
+    last_written_revision: Arc<Mutex<u64>>,
 }
 
 fn sort_summaries(summaries: &mut [TicketSummary]) {
@@ -306,15 +418,197 @@ impl TicketService {
         Self {
             state: Mutex::new(TicketState {
                 tickets: BTreeMap::new(),
+                config: TicketsConfig::default().normalized(),
                 next_id: 1,
                 total_comments: 0,
                 revision: 0,
+                last_create_ms: BTreeMap::new(),
+                last_comment_ms: BTreeMap::new(),
             }),
+            data_dir: Mutex::new(None),
+            write_lock: Arc::new(Mutex::new(())),
+            last_written_revision: Arc::new(Mutex::new(0)),
         }
     }
 
     fn lock(&self) -> MutexGuard<'_, TicketState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    #[must_use]
+    pub fn config(&self) -> TicketsConfig {
+        self.lock().config.clone()
+    }
+
+    pub fn replace_config(&self, config: TicketsConfig) {
+        self.lock().config = config.normalized();
+    }
+
+    pub fn reload_config(&self, store: &dyn ConfigStore) -> SdkResult<TicketsConfig> {
+        let config = load_config(store)?;
+        self.replace_config(config.clone());
+        Ok(config)
+    }
+
+    pub fn persist_config(&self, store: &dyn ConfigStore) -> SdkResult<()> {
+        save_config(store, &self.config())
+    }
+
+    pub fn set_data_dir(&self, dir: PathBuf) {
+        *self.data_dir.lock().unwrap_or_else(PoisonError::into_inner) = Some(dir);
+    }
+
+    fn state_snapshot(&self) -> Option<(PathBuf, u64, StoredState)> {
+        let dir = self
+            .data_dir
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()?;
+        let state = self.lock();
+        let stored = StoredState {
+            version: STATE_VERSION,
+            tickets: state
+                .tickets
+                .values()
+                .map(|ticket| StoredTicket {
+                    id: ticket.id,
+                    subject: ticket.subject.clone(),
+                    body: ticket.body.clone(),
+                    opener: ticket.opener,
+                    opener_name: ticket.opener_name.clone(),
+                    status: ticket.status,
+                    priority: ticket.priority,
+                    assignee: ticket.assignee,
+                    assignee_name: ticket.assignee_name.clone(),
+                    closed_by: ticket.closed_by.clone(),
+                    comments: ticket.comments.clone(),
+                    reopen_count: ticket.reopen_count,
+                })
+                .collect(),
+            next_id: state.next_id,
+            total_comments: state.total_comments,
+        };
+        Some((dir, state.revision, stored))
+    }
+
+    pub fn load_state(&self) -> Result<bool, String> {
+        let Some(dir) = self
+            .data_dir
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+        else {
+            return Ok(false);
+        };
+        let path = confined_read_path(&dir, Path::new(STATE_FILE)).map_err(|e| e.to_string())?;
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(err) => return Err(err.to_string()),
+        };
+        let stored: StoredState =
+            serde_json::from_slice(&bytes).map_err(|err| format!("invalid state: {err}"))?;
+        if stored.version != STATE_VERSION {
+            return Err(format!(
+                "unsupported {STATE_FILE} version {} (expected {STATE_VERSION})",
+                stored.version
+            ));
+        }
+        if stored.tickets.len() > MAX_TICKETS {
+            return Err("persisted ticket limit exceeded".to_owned());
+        }
+        let mut tickets = BTreeMap::new();
+        let mut total_comments = 0u64;
+        for entry in stored.tickets {
+            if !valid_subject(&entry.subject)
+                || !valid_body(&entry.body)
+                || entry.comments.len() > MAX_COMMENTS_PER_TICKET
+                || entry
+                    .comments
+                    .iter()
+                    .any(|comment| !valid_comment(&comment.body))
+            {
+                return Err("invalid persisted ticket".to_owned());
+            }
+            if tickets.contains_key(&entry.id) {
+                return Err("duplicate persisted ticket".to_owned());
+            }
+            total_comments = total_comments.saturating_add(entry.comments.len() as u64);
+            tickets.insert(
+                entry.id,
+                TicketRecord {
+                    id: entry.id,
+                    subject: entry.subject.trim().to_owned(),
+                    body: entry.body.trim().to_owned(),
+                    opener: entry.opener,
+                    opener_name: entry.opener_name,
+                    status: entry.status,
+                    priority: entry.priority,
+                    assignee: entry.assignee,
+                    assignee_name: entry.assignee_name,
+                    closed_by: entry.closed_by,
+                    comments: entry.comments,
+                    reopen_count: entry.reopen_count,
+                },
+            );
+        }
+        let next_id = stored
+            .next_id
+            .max(tickets.keys().copied().max().unwrap_or(0).saturating_add(1));
+        let mut state = self.lock();
+        state.tickets = tickets;
+        state.next_id = next_id;
+        state.total_comments = stored.total_comments.max(total_comments);
+        state.last_create_ms.clear();
+        state.last_comment_ms.clear();
+        state.revision = state.revision.saturating_add(1);
+        Ok(true)
+    }
+
+    pub fn persist_state(&self) -> Result<(), String> {
+        let Some((dir, revision, stored)) = self.state_snapshot() else {
+            return Ok(());
+        };
+        let _guard = self
+            .write_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut last = self
+            .last_written_revision
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if revision < *last {
+            return Ok(());
+        }
+        let bytes = serde_json::to_vec(&stored).map_err(|err| err.to_string())?;
+        let path = confined_write_path(&dir, Path::new(STATE_FILE)).map_err(|e| e.to_string())?;
+        atomic_write(&path, &bytes).map_err(|e| e.to_string())?;
+        *last = revision;
+        Ok(())
+    }
+
+    pub fn persist_state_async(&self) {
+        let Some((dir, revision, stored)) = self.state_snapshot() else {
+            return;
+        };
+        let write_lock = Arc::clone(&self.write_lock);
+        let last_written = Arc::clone(&self.last_written_revision);
+        std::thread::spawn(move || {
+            let _guard = write_lock.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut last = last_written.lock().unwrap_or_else(PoisonError::into_inner);
+            if revision < *last {
+                return;
+            }
+            let Ok(bytes) = serde_json::to_vec(&stored) else {
+                return;
+            };
+            let Ok(path) = confined_write_path(&dir, Path::new(STATE_FILE)) else {
+                return;
+            };
+            if atomic_write(&path, &bytes).is_ok() {
+                *last = revision;
+            }
+        });
     }
 
     pub fn create_ticket(
@@ -325,6 +619,30 @@ impl TicketService {
         body: &str,
         priority: Priority,
     ) -> Result<TicketView, TicketError> {
+        self.create_ticket_inner(opener, opener_name, subject, body, priority, None)
+    }
+
+    pub fn create_ticket_at(
+        &self,
+        opener: PlayerId,
+        opener_name: &str,
+        subject: &str,
+        body: &str,
+        priority: Priority,
+        now_ms: u64,
+    ) -> Result<TicketView, TicketError> {
+        self.create_ticket_inner(opener, opener_name, subject, body, priority, Some(now_ms))
+    }
+
+    fn create_ticket_inner(
+        &self,
+        opener: PlayerId,
+        opener_name: &str,
+        subject: &str,
+        body: &str,
+        priority: Priority,
+        now_ms: Option<u64>,
+    ) -> Result<TicketView, TicketError> {
         if !valid_subject(subject) {
             return Err(TicketError::InvalidSubject);
         }
@@ -332,6 +650,14 @@ impl TicketService {
             return Err(TicketError::InvalidBody);
         }
         let mut state = self.lock();
+        if let Some(now) = now_ms {
+            let cooldown = state.config.cooldown_ms;
+            if let Some(last) = state.last_create_ms.get(&opener)
+                && now < last.saturating_add(cooldown)
+            {
+                return Err(TicketError::CooldownActive);
+            }
+        }
         if state.tickets.len() >= MAX_TICKETS {
             return Err(TicketError::TicketLimitReached);
         }
@@ -361,7 +687,12 @@ impl TicketService {
         };
         let view = record.view();
         state.tickets.insert(id, record);
+        if let Some(now) = now_ms {
+            state.last_create_ms.insert(opener, now);
+        }
         state.revision = state.revision.saturating_add(1);
+        drop(state);
+        self.persist_state_async();
         Ok(view)
     }
 
@@ -395,6 +726,67 @@ impl TicketService {
         summaries
     }
 
+    /// Filters tickets by owner, status and search query, then returns one page.
+    #[must_use]
+    pub fn list_tickets_page(
+        &self,
+        player_filter: Option<PlayerId>,
+        status: Option<TicketStatus>,
+        query: &str,
+        page: usize,
+        page_size: usize,
+    ) -> TicketPage {
+        let page_size = page_size.clamp(1, MAX_PAGE_SIZE);
+        let needle = query.trim().to_ascii_lowercase();
+        let state = self.lock();
+        let mut summaries: Vec<TicketSummary> = state
+            .tickets
+            .values()
+            .filter(|ticket| player_filter.is_none_or(|player| ticket.opener == player))
+            .filter(|ticket| status.is_none_or(|status| ticket.status == status))
+            .filter(|ticket| {
+                if needle.is_empty() {
+                    return true;
+                }
+                ticket.id.to_string().contains(needle.as_str())
+                    || ticket
+                        .subject
+                        .to_ascii_lowercase()
+                        .contains(needle.as_str())
+                    || ticket.body.to_ascii_lowercase().contains(needle.as_str())
+                    || ticket
+                        .opener_name
+                        .to_ascii_lowercase()
+                        .contains(needle.as_str())
+                    || ticket
+                        .assignee_name
+                        .as_deref()
+                        .is_some_and(|name| name.to_ascii_lowercase().contains(needle.as_str()))
+                    || ticket.comments.iter().any(|comment| {
+                        comment.body.to_ascii_lowercase().contains(needle.as_str())
+                            || comment
+                                .author_name
+                                .to_ascii_lowercase()
+                                .contains(needle.as_str())
+                    })
+            })
+            .map(TicketRecord::summary)
+            .collect();
+        sort_summaries(&mut summaries);
+        let total = summaries.len();
+        let pages = total.div_ceil(page_size);
+        let current = page.min(pages.saturating_sub(1));
+        let start = current.saturating_mul(page_size);
+        let end = (start + page_size).min(total);
+        TicketPage {
+            tickets: summaries.get(start..end).unwrap_or(&[]).to_vec(),
+            page: current,
+            pages,
+            page_size,
+            total,
+        }
+    }
+
     pub fn claim_ticket(
         &self,
         id: u64,
@@ -416,6 +808,8 @@ impl TicketService {
         ticket.assignee_name = Some(clean_actor_name(staff_name));
         let view = ticket.view();
         state.revision = state.revision.saturating_add(1);
+        drop(state);
+        self.persist_state_async();
         Ok(view)
     }
 
@@ -427,6 +821,8 @@ impl TicketService {
         ticket.priority = priority;
         let view = ticket.view();
         state.revision = state.revision.saturating_add(1);
+        drop(state);
+        self.persist_state_async();
         Ok(view)
     }
 
@@ -438,10 +834,44 @@ impl TicketService {
         body: &str,
         staff: bool,
     ) -> Result<TicketView, TicketError> {
+        self.comment_ticket_inner(id, author, author_name, body, staff, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn comment_ticket_at(
+        &self,
+        id: u64,
+        author: PlayerId,
+        author_name: &str,
+        body: &str,
+        staff: bool,
+        now_ms: u64,
+    ) -> Result<TicketView, TicketError> {
+        self.comment_ticket_inner(id, author, author_name, body, staff, Some(now_ms))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn comment_ticket_inner(
+        &self,
+        id: u64,
+        author: PlayerId,
+        author_name: &str,
+        body: &str,
+        staff: bool,
+        now_ms: Option<u64>,
+    ) -> Result<TicketView, TicketError> {
         if !valid_comment(body) {
             return Err(TicketError::InvalidComment);
         }
         let mut state = self.lock();
+        if let Some(now) = now_ms {
+            let cooldown = state.config.comment_cooldown_ms;
+            if let Some(last) = state.last_comment_ms.get(&author)
+                && now < last.saturating_add(cooldown)
+            {
+                return Err(TicketError::CooldownActive);
+            }
+        }
         let Some(ticket) = state.tickets.get_mut(&id) else {
             return Err(TicketError::NotFound);
         };
@@ -458,8 +888,13 @@ impl TicketService {
             staff,
         });
         let view = ticket.view();
+        if let Some(now) = now_ms {
+            state.last_comment_ms.insert(author, now);
+        }
         state.total_comments = state.total_comments.saturating_add(1);
         state.revision = state.revision.saturating_add(1);
+        drop(state);
+        self.persist_state_async();
         Ok(view)
     }
 
@@ -475,6 +910,8 @@ impl TicketService {
         ticket.closed_by = Some(clean_actor_name(actor_name));
         let view = ticket.view();
         state.revision = state.revision.saturating_add(1);
+        drop(state);
+        self.persist_state_async();
         Ok(view)
     }
 
@@ -493,6 +930,8 @@ impl TicketService {
         ticket.reopen_count = ticket.reopen_count.saturating_add(1);
         let view = ticket.view();
         state.revision = state.revision.saturating_add(1);
+        drop(state);
+        self.persist_state_async();
         Ok(view)
     }
 
@@ -670,6 +1109,24 @@ fn can_access_ticket(
             .is_some_and(|id| id.0 == ticket.opener)
 }
 
+pub fn notify_staff(server: &mut dyn ServerContext, message: &str) -> usize {
+    let ids = server.online_player_ids();
+    let text = Component::text(message.to_owned());
+    let mut notified = 0usize;
+    for id in ids {
+        let allowed = server.permissions().has_permission(id, STAFF_PERMISSION);
+        if allowed && server.with_player(id, &mut |player| player.send_component(&text)) {
+            notified = notified.saturating_add(1);
+        }
+    }
+    notified
+}
+
+pub fn notify_owner(server: &mut dyn ServerContext, owner: PlayerId, message: &str) -> bool {
+    let text = Component::text(message.to_owned());
+    server.with_player(owner, &mut |player| player.send_component(&text))
+}
+
 fn handle_ticket_command(
     service: &TicketService,
     ctx: &CommandContext<'_>,
@@ -678,7 +1135,7 @@ fn handle_ticket_command(
 ) -> CommandResult {
     let Some(sub) = ctx.args.first().map(String::as_str) else {
         let usage = format!(
-            "{TICKET_PREFIX} Usage: /ticket <create|list|view|claim|priority|comment|close|reopen>"
+            "{TICKET_PREFIX} Usage: /ticket <create|list|search|view|claim|priority|comment|close|reopen|reload>"
         );
         sink.send_message(&usage);
         return CommandResult::Usage(usage);
@@ -707,9 +1164,27 @@ fn handle_ticket_command(
                 sink.send_message(&message);
                 return CommandResult::Error(message);
             }
-            match service.create_ticket(opener, ctx.actor.name(), subject, &body, Priority::Normal)
-            {
+            match service.create_ticket_at(
+                opener,
+                ctx.actor.name(),
+                subject,
+                &body,
+                Priority::Normal,
+                current_millis(),
+            ) {
                 Ok(view) => {
+                    if service.config().notify_staff {
+                        notify_staff(
+                            server,
+                            &format!(
+                                "{TICKET_PREFIX} New ticket #{} [{}] by {}: {}",
+                                view.id,
+                                view.priority.as_str(),
+                                view.opener_name,
+                                view.subject
+                            ),
+                        );
+                    }
                     let message = format!(
                         "{TICKET_PREFIX} Created ticket #{} [{}]: {}",
                         view.id,
@@ -728,34 +1203,104 @@ fn handle_ticket_command(
         }
         "list" => {
             let staff = staff_allowed(ctx, server);
-            let filter = match ctx.args.get(1) {
-                Some(raw) => match TicketStatus::from_name(raw) {
-                    Some(status) => Some(status),
-                    None => {
+            let mut status = None;
+            let mut page = 1usize;
+            let mut index = 1usize;
+            if let Some(raw) = ctx.args.get(index) {
+                if let Ok(parsed) = raw.parse::<usize>() {
+                    page = parsed.max(1);
+                    index += 1;
+                } else {
+                    let Some(parsed_status) = TicketStatus::from_name(raw) else {
                         let message = format!("{TICKET_PREFIX} {}", TicketError::InvalidStatus);
                         sink.send_message(&message);
                         return CommandResult::Error(message);
-                    }
-                },
-                None => None,
-            };
-            let mut summaries = if staff {
-                service.list_tickets()
+                    };
+                    status = Some(parsed_status);
+                    index += 1;
+                }
+            }
+            if let Some(raw) = ctx.args.get(index)
+                && let Ok(parsed) = raw.parse::<usize>()
+            {
+                page = parsed.max(1);
+            }
+            let player_filter = if staff {
+                None
             } else if let Some(player) = ctx.actor.player_id() {
-                service.list_tickets_for_player(player)
+                Some(player)
             } else {
                 let message = format!("{TICKET_PREFIX} Staff permission required.");
                 sink.send_message(&message);
                 return CommandResult::Denied(message);
             };
-            if let Some(status) = filter {
-                summaries.retain(|summary| summary.status == status);
-            }
-            let message = if summaries.is_empty() {
+            let config = service.config();
+            let result = service.list_tickets_page(
+                player_filter,
+                status,
+                "",
+                page.saturating_sub(1),
+                config.page_size,
+            );
+            let message = if result.tickets.is_empty() {
                 format!("{TICKET_PREFIX} No tickets found.")
             } else {
-                let lines: Vec<String> = summaries.iter().map(format_summary).collect();
-                format!("{TICKET_PREFIX} Tickets: {}", lines.join(" | "))
+                let lines: Vec<String> = result.tickets.iter().map(format_summary).collect();
+                format!(
+                    "{TICKET_PREFIX} Tickets (page {}/{} of {}): {}",
+                    result.page + 1,
+                    result.pages.max(1),
+                    result.total,
+                    lines.join(" | ")
+                )
+            };
+            sink.send_message(&message);
+            CommandResult::Ok(Some(message))
+        }
+        "search" => {
+            if ctx.args.get(1).is_none() {
+                let usage = format!("{TICKET_PREFIX} Usage: /ticket search <query> [page]");
+                sink.send_message(&usage);
+                return CommandResult::Usage(usage);
+            }
+            let staff = staff_allowed(ctx, server);
+            let player_filter = if staff {
+                None
+            } else if let Some(player) = ctx.actor.player_id() {
+                Some(player)
+            } else {
+                let message = format!("{TICKET_PREFIX} Staff permission required.");
+                sink.send_message(&message);
+                return CommandResult::Denied(message);
+            };
+            let mut terms: Vec<&str> = ctx.args.iter().skip(1).map(String::as_str).collect();
+            let mut page = 1usize;
+            if terms.len() > 1
+                && let Ok(parsed) = terms.last().copied().unwrap_or_default().parse::<usize>()
+            {
+                page = parsed.max(1);
+                let _ = terms.pop();
+            }
+            let query = terms.join(" ");
+            let config = service.config();
+            let result = service.list_tickets_page(
+                player_filter,
+                None,
+                &query,
+                page.saturating_sub(1),
+                config.page_size,
+            );
+            let message = if result.tickets.is_empty() {
+                format!("{TICKET_PREFIX} No tickets matched '{query}'.")
+            } else {
+                let lines: Vec<String> = result.tickets.iter().map(format_summary).collect();
+                format!(
+                    "{TICKET_PREFIX} Search '{query}' (page {}/{} of {}): {}",
+                    result.page + 1,
+                    result.pages.max(1),
+                    result.total,
+                    lines.join(" | ")
+                )
             };
             sink.send_message(&message);
             CommandResult::Ok(Some(message))
@@ -835,6 +1380,17 @@ fn handle_ticket_command(
             };
             match service.claim_ticket(id, actor_id(ctx), ctx.actor.name()) {
                 Ok(view) => {
+                    if service.config().notify_owner {
+                        notify_owner(
+                            server,
+                            PlayerId::new(view.opener),
+                            &format!(
+                                "{TICKET_PREFIX} Ticket #{} was claimed by {}.",
+                                view.id,
+                                view.assignee_name.as_deref().unwrap_or("staff")
+                            ),
+                        );
+                    }
                     let message = format!(
                         "{TICKET_PREFIX} Claimed ticket #{} for {}.",
                         view.id,
@@ -871,6 +1427,17 @@ fn handle_ticket_command(
             };
             match service.set_priority(id, priority) {
                 Ok(view) => {
+                    if service.config().notify_owner {
+                        notify_owner(
+                            server,
+                            PlayerId::new(view.opener),
+                            &format!(
+                                "{TICKET_PREFIX} Ticket #{} priority is now {}.",
+                                view.id,
+                                view.priority.as_str()
+                            ),
+                        );
+                    }
                     let message = format!(
                         "{TICKET_PREFIX} Set ticket #{} priority to {}.",
                         view.id,
@@ -923,8 +1490,34 @@ fn handle_ticket_command(
                 return CommandResult::Error(message);
             }
             let staff = staff_allowed(ctx, server);
-            match service.comment_ticket(id, actor_id(ctx), ctx.actor.name(), &body, staff) {
+            match service.comment_ticket_at(
+                id,
+                actor_id(ctx),
+                ctx.actor.name(),
+                &body,
+                staff,
+                current_millis(),
+            ) {
                 Ok(view) => {
+                    let config = service.config();
+                    if staff && config.notify_owner {
+                        notify_owner(
+                            server,
+                            PlayerId::new(view.opener),
+                            &format!(
+                                "{TICKET_PREFIX} Staff commented on ticket #{}: {}",
+                                view.id, body
+                            ),
+                        );
+                    } else if !staff && config.notify_staff {
+                        notify_staff(
+                            server,
+                            &format!(
+                                "{TICKET_PREFIX} {} commented on ticket #{}: {}",
+                                view.opener_name, view.id, body
+                            ),
+                        );
+                    }
                     let message = format!(
                         "{TICKET_PREFIX} Commented on ticket #{} ({} comment(s)).",
                         view.id,
@@ -966,6 +1559,13 @@ fn handle_ticket_command(
             }
             match service.close_ticket(id, ctx.actor.name()) {
                 Ok(view) => {
+                    if service.config().notify_owner {
+                        notify_owner(
+                            server,
+                            PlayerId::new(view.opener),
+                            &format!("{TICKET_PREFIX} Ticket #{} was closed.", view.id),
+                        );
+                    }
                     let message = format!("{TICKET_PREFIX} Closed ticket #{}.", view.id);
                     sink.send_message(&message);
                     CommandResult::Ok(Some(message))
@@ -1003,6 +1603,13 @@ fn handle_ticket_command(
             }
             match service.reopen_ticket(id, ctx.actor.name()) {
                 Ok(view) => {
+                    if service.config().notify_owner {
+                        notify_owner(
+                            server,
+                            PlayerId::new(view.opener),
+                            &format!("{TICKET_PREFIX} Ticket #{} was reopened.", view.id),
+                        );
+                    }
                     let message = format!(
                         "{TICKET_PREFIX} Reopened ticket #{} (reopen count: {}).",
                         view.id, view.reopen_count
@@ -1012,6 +1619,29 @@ fn handle_ticket_command(
                 }
                 Err(err) => {
                     let message = format!("{TICKET_PREFIX} {err}");
+                    sink.send_message(&message);
+                    CommandResult::Error(message)
+                }
+            }
+        }
+        "reload" => {
+            if !staff_allowed(ctx, server) {
+                let message = format!("{TICKET_PREFIX} Staff permission required.");
+                sink.send_message(&message);
+                return CommandResult::Denied(message);
+            }
+            let store = ScopedConfigStore::new(server.config(), PLUGIN_NAME);
+            match service.reload_config(&store) {
+                Ok(config) => {
+                    let message = format!(
+                        "{TICKET_PREFIX} Reloaded {CONFIG_PATH} (cooldown_ms={}, comment_cooldown_ms={}, page_size={})",
+                        config.cooldown_ms, config.comment_cooldown_ms, config.page_size
+                    );
+                    sink.send_message(&message);
+                    CommandResult::Ok(Some(message))
+                }
+                Err(err) => {
+                    let message = format!("{TICKET_PREFIX} Reload failed: {err}");
                     sink.send_message(&message);
                     CommandResult::Error(message)
                 }
@@ -1031,18 +1661,55 @@ impl Plugin for SunriseTicketsPlugin {
     }
 
     fn on_enable(&mut self, ctx: &mut PluginContext<'_>) -> SdkResult<()> {
+        let config_result = {
+            let store = ctx.config();
+            let loaded = load_config(&store);
+            if !store.exists(CONFIG_PATH) {
+                let config = TicketsConfig::default().normalized();
+                save_config(&store, &config)?;
+                Ok(config)
+            } else {
+                loaded
+            }
+        };
+        let config = match config_result {
+            Ok(config) => config,
+            Err(err) => {
+                ctx.logger().warn(
+                    PLUGIN_NAME,
+                    &format!("failed to load config, using defaults: {err}"),
+                );
+                TicketsConfig::default().normalized()
+            }
+        };
+        self.service.replace_config(config);
+        self.service.set_data_dir(ctx.data_dir());
+        if let Err(err) = self.service.load_state() {
+            ctx.logger()
+                .warn(PLUGIN_NAME, &format!("failed to load state: {err}"));
+        }
         let service = Arc::clone(&self.service);
         ctx.register_command(
             CommandSpec::new("ticket")
                 .alias("tickets")
                 .description("Create and manage player support tickets")
-                .usage("/ticket <create|list|view|claim|priority|comment|close|reopen>")
+                .usage(
+                    "/ticket <create|list|search|view|claim|priority|comment|close|reopen|reload>",
+                )
                 .subcommand(
                     CommandSpec::new("create")
                         .arg(ArgSpec::required("subject"))
                         .arg(ArgSpec::required("message").with_type(ArgumentType::GreedyString)),
                 )
-                .subcommand(CommandSpec::new("list").arg(ArgSpec::optional("status")))
+                .subcommand(
+                    CommandSpec::new("list")
+                        .arg(ArgSpec::optional("status"))
+                        .arg(ArgSpec::optional("page")),
+                )
+                .subcommand(
+                    CommandSpec::new("search")
+                        .arg(ArgSpec::required("query").with_type(ArgumentType::GreedyString)),
+                )
                 .subcommand(CommandSpec::new("view").arg(ArgSpec::required("id")))
                 .subcommand(
                     CommandSpec::new("claim")
@@ -1061,7 +1728,8 @@ impl Plugin for SunriseTicketsPlugin {
                         .arg(ArgSpec::required("message").with_type(ArgumentType::GreedyString)),
                 )
                 .subcommand(CommandSpec::new("close").arg(ArgSpec::required("id")))
-                .subcommand(CommandSpec::new("reopen").arg(ArgSpec::required("id"))),
+                .subcommand(CommandSpec::new("reopen").arg(ArgSpec::required("id")))
+                .subcommand(CommandSpec::new("reload").permission(STAFF_PERMISSION)),
             Box::new(move |command_ctx, server, sink| {
                 handle_ticket_command(&service, command_ctx, server, sink)
             }),
@@ -1072,12 +1740,25 @@ impl Plugin for SunriseTicketsPlugin {
     }
 
     fn on_disable(&mut self, ctx: &mut PluginContext<'_>) -> SdkResult<()> {
+        let persist_result = {
+            let store = ctx.config();
+            self.service.persist_config(&store)
+        };
+        if let Err(err) = persist_result {
+            ctx.logger()
+                .warn(PLUGIN_NAME, &format!("failed to persist config: {err}"));
+        }
+        if let Err(err) = self.service.persist_state() {
+            ctx.logger()
+                .warn(PLUGIN_NAME, &format!("failed to persist state: {err}"));
+        }
         ctx.logger().info(PLUGIN_NAME, "disabled");
         Ok(())
     }
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
 
@@ -1271,9 +1952,189 @@ mod tests {
         }
     }
 
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "sunrise-tickets-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn crash_restart_restores_tickets_comments_and_ids() {
+        let dir = temp_dir("restart");
+        let service = TicketService::new();
+        service.set_data_dir(dir.clone());
+        ok(service.create_ticket(
+            player(1),
+            "Steve",
+            "Cannot break blocks",
+            "Breaking blocks does nothing.",
+            Priority::High,
+        ));
+        ok(service.comment_ticket(1, player(9), "Alex", "Looking into it.", true));
+        ok(service.claim_ticket(1, player(9), "Alex"));
+        service.persist_state().expect("persist");
+
+        let restarted = TicketService::new();
+        restarted.set_data_dir(dir.clone());
+        assert!(ok(restarted.load_state()));
+        let view = ok(restarted.view_ticket(1).ok_or("missing ticket"));
+        assert_eq!(view.subject, "Cannot break blocks");
+        assert_eq!(view.priority, Priority::High);
+        assert_eq!(view.status, TicketStatus::Claimed);
+        assert_eq!(view.comments.len(), 1);
+        assert_eq!(view.assignee, Some(9));
+        let next = ok(restarted.create_ticket(player(2), "Alex", "next", "body", Priority::Low));
+        assert_eq!(next.id, 2);
+        assert_eq!(restarted.panel_snapshot().total_comments, 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn pagination_search_and_filters() {
+        let service = TicketService::new();
+        for index in 0..5 {
+            let player_id = if index % 2 == 0 { player(1) } else { player(2) };
+            ok(service.create_ticket(
+                player_id,
+                "Player",
+                &format!("subject {index} crash"),
+                if index == 4 {
+                    "needle body"
+                } else {
+                    "plain body"
+                },
+                if index == 0 {
+                    Priority::Urgent
+                } else {
+                    Priority::Normal
+                },
+            ));
+        }
+        let first = service.list_tickets_page(None, None, "", 0, 2);
+        assert_eq!(first.total, 5);
+        assert_eq!(first.pages, 3);
+        assert_eq!(first.tickets.len(), 2);
+        assert_eq!(first.tickets[0].id, 1);
+        assert_eq!(first.tickets[1].id, 5);
+        let last = service.list_tickets_page(None, None, "", 99, 2);
+        assert_eq!(last.page, 2);
+        assert_eq!(last.tickets.len(), 1);
+        assert_eq!(last.tickets[0].id, 2);
+        let search = service.list_tickets_page(None, None, "needle", 0, 10);
+        assert_eq!(search.total, 1);
+        assert_eq!(search.tickets[0].id, 5);
+        let mine = service.list_tickets_page(Some(player(1)), None, "", 0, 10);
+        assert_eq!(mine.total, 3);
+        assert!(mine.tickets.iter().all(|ticket| ticket.opener == 1));
+        let urgent = service.list_tickets_page(None, Some(TicketStatus::Closed), "", 0, 10);
+        assert_eq!(urgent.total, 0);
+        let empty = service.list_tickets_page(None, None, "", 0, 10);
+        assert_eq!(empty.page, 0);
+        assert_eq!(empty.pages, 1);
+    }
+
+    #[test]
+    fn cooldowns_apply_to_creation_and_comments() {
+        let service = TicketService::new();
+        service.replace_config(TicketsConfig {
+            cooldown_ms: 1_000,
+            comment_cooldown_ms: 500,
+            ..TicketsConfig::default()
+        });
+        ok(service.create_ticket_at(player(1), "Steve", "first", "body", Priority::Normal, 100));
+        assert_eq!(
+            service.create_ticket_at(player(1), "Steve", "second", "body", Priority::Normal, 500,),
+            Err(TicketError::CooldownActive)
+        );
+        ok(service.create_ticket_at(
+            player(1),
+            "Steve",
+            "second",
+            "body",
+            Priority::Normal,
+            1_100,
+        ));
+        ok(service.comment_ticket_at(1, player(1), "Steve", "hello", false, 2_000));
+        assert_eq!(
+            service.comment_ticket_at(1, player(1), "Steve", "again", false, 2_200),
+            Err(TicketError::CooldownActive)
+        );
+        ok(service.comment_ticket_at(1, player(1), "Steve", "again", false, 2_500));
+    }
+
+    #[test]
+    fn staff_and_owner_notifications_are_delivered() {
+        use sunrise_plugin_sdk::live_host::LiveServerHost;
+        use sunrise_plugin_sdk::player::MockPlayer;
+        use sunrise_plugin_sdk::spatial::Location;
+
+        let mut host = LiveServerHost::new();
+        let world = ok(sunrise_plugin_sdk::identity::WorldId::new("overworld"));
+        host.server_mut().add_player(MockPlayer::new(
+            player(9),
+            "Staff",
+            Location::at(world.clone(), 0.0, 64.0, 0.0),
+        ));
+        host.server_mut().add_player(MockPlayer::new(
+            player(1),
+            "Steve",
+            Location::at(world, 0.0, 64.0, 0.0),
+        ));
+        let staff_notified = notify_staff(&mut host, "[Tickets] New ticket #1");
+        assert_eq!(staff_notified, 2);
+        assert!(notify_owner(
+            &mut host,
+            player(1),
+            "[Tickets] Your ticket changed"
+        ));
+        let staff_view = ok(host.server().mock_player(player(9)).ok_or("missing"));
+        assert!(
+            staff_view
+                .sent_components()
+                .iter()
+                .any(|c| c.to_plain_text().contains("New ticket #1"))
+        );
+        let owner_view = ok(host.server().mock_player(player(1)).ok_or("missing"));
+        assert!(
+            owner_view
+                .sent_components()
+                .iter()
+                .any(|c| c.to_plain_text().contains("Your ticket changed"))
+        );
+    }
+
+    #[test]
+    fn config_round_trip_is_normalized() {
+        use sunrise_plugin_sdk::config::MemoryConfigStore;
+
+        let store = MemoryConfigStore::new();
+        let config = TicketsConfig {
+            cooldown_ms: 999_999,
+            comment_cooldown_ms: 1,
+            page_size: 0,
+            notify_staff: false,
+            notify_owner: true,
+        };
+        let normalized = config.clone().normalized();
+        assert_eq!(normalized.cooldown_ms, 600_000);
+        assert_eq!(normalized.page_size, 1);
+        ok(save_config(&store, &config));
+        assert_eq!(ok(load_config(&store)), normalized);
+    }
+
     #[test]
     fn lifecycle() {
+        let dir = temp_dir("lifecycle");
         let mut host = LiveServerHost::new();
+        host.server_mut().set_data_dir(dir.clone());
         let mut manager = PluginManager::new();
         assert!(
             manager
@@ -1283,5 +2144,6 @@ mod tests {
         assert!(manager.enable_plugin(PLUGIN_NAME, &mut host).is_ok());
         assert_eq!(manager.state(PLUGIN_NAME), Some(&PluginState::Enabled));
         assert!(manager.disable_plugin(PLUGIN_NAME, &mut host).is_ok());
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

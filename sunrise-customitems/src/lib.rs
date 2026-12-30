@@ -3,25 +3,44 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use serde::{Deserialize, Serialize};
 use sunrise_plugin_sdk::admin_panel::{PanelDescriptor, PanelWidget};
+use sunrise_plugin_sdk::attribute::{
+    AttributeModifier, AttributeOperation as SdkAttributeOperation,
+};
 use sunrise_plugin_sdk::command::{ArgSpec, CommandContext, CommandSpec};
 use sunrise_plugin_sdk::component::Component;
 use sunrise_plugin_sdk::config::ConfigStore;
-use sunrise_plugin_sdk::error::SdkResult;
+use sunrise_plugin_sdk::entity::{EquipmentSlot, EquipmentSlotGroup};
+use sunrise_plugin_sdk::error::{SdkError, SdkResult};
+use sunrise_plugin_sdk::event::EventPriority;
+use sunrise_plugin_sdk::events::block::{BlockBreakEvent, BlockPlaceEvent};
+use sunrise_plugin_sdk::events::player::PlayerDropItemEvent;
 use sunrise_plugin_sdk::identity::PlayerId;
 use sunrise_plugin_sdk::item::{ItemStack, MaterialId};
-use sunrise_plugin_sdk::pdc::NamespacedKey;
+use sunrise_plugin_sdk::pdc::{NamespacedKey, PdcValue};
 use sunrise_plugin_sdk::plugin::{ApiVersion, CommandResult, PluginMeta};
 use sunrise_plugin_sdk::prelude::{Plugin, PluginContext, ServerContext};
+use sunrise_plugin_sdk::spatial::Location;
+
+mod storage;
+use crate::storage::{atomic_write, confined_read_path, confined_write_path};
 
 pub const PLUGIN_NAME: &str = "sunrise-customitems";
 pub const CITEM_PREFIX: &str = "[CustomItems]";
 pub const ADMIN_PERMISSION: &str = "sunrise.customitems.admin";
 pub const PACK_FORMAT: u32 = 46;
 pub const REGISTRY_FILE: &str = "sunrise-customitems/registry.json";
+pub const CONFIG_PATH: &str = "customitems.toml";
+pub const STATE_FILE: &str = "customitems-state.json";
+const STATE_VERSION: u32 = 1;
+pub const DEFAULT_MAX_REGISTRY_BYTES: usize = 1_048_576;
+pub const MAX_REGISTRY_BYTES_LIMIT: usize = 4 * 1024 * 1024;
+const CUSTOM_ITEM_PDC_KEY: NamespacedKey = NamespacedKey::from_static("sunrise", "custom_item");
+const CUSTOM_BLOCK_PDC_KEY: NamespacedKey = NamespacedKey::from_static("sunrise", "custom_block");
 pub const MAX_ITEMS: usize = 4_096;
 pub const MAX_BLOCKS: usize = 4_096;
 pub const MAX_KEY_PART: usize = 64;
@@ -31,6 +50,48 @@ pub const MAX_LORE_LINE: usize = 128;
 pub const MAX_ENCHANTMENTS: usize = 16;
 pub const MAX_ATTRIBUTES: usize = 16;
 pub const MAX_RECIPE_INGREDIENTS: usize = 9;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CustomItemsConfig {
+    pub prevent_custom_item_drop: bool,
+    pub max_registry_bytes: usize,
+}
+
+impl Default for CustomItemsConfig {
+    fn default() -> Self {
+        Self {
+            prevent_custom_item_drop: false,
+            max_registry_bytes: DEFAULT_MAX_REGISTRY_BYTES,
+        }
+    }
+}
+
+impl CustomItemsConfig {
+    #[must_use]
+    pub fn normalized(mut self) -> Self {
+        self.max_registry_bytes = self
+            .max_registry_bytes
+            .clamp(1_024, MAX_REGISTRY_BYTES_LIMIT);
+        self
+    }
+}
+
+pub fn load_config(store: &dyn ConfigStore) -> SdkResult<CustomItemsConfig> {
+    match store.load_raw(CONFIG_PATH)? {
+        Some(raw) => toml::from_str::<CustomItemsConfig>(&raw)
+            .map(CustomItemsConfig::normalized)
+            .map_err(|err| SdkError::ConfigError(format!("invalid {CONFIG_PATH}: {err}"))),
+        None => Ok(CustomItemsConfig::default().normalized()),
+    }
+}
+
+pub fn save_config(store: &dyn ConfigStore, config: &CustomItemsConfig) -> SdkResult<()> {
+    let normalized = config.clone().normalized();
+    let raw = toml::to_string(&normalized)
+        .map_err(|err| SdkError::ConfigError(format!("failed to render {CONFIG_PATH}: {err}")))?;
+    store.save_raw(CONFIG_PATH, &raw)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CustomItemError {
@@ -50,6 +111,7 @@ pub enum CustomItemError {
     TooManyItems,
     TooManyBlocks,
     InvalidDocument,
+    DocumentTooLarge,
 }
 
 impl fmt::Display for CustomItemError {
@@ -83,6 +145,7 @@ impl fmt::Display for CustomItemError {
             Self::TooManyItems => f.write_str("custom item limit reached"),
             Self::TooManyBlocks => f.write_str("custom block limit reached"),
             Self::InvalidDocument => f.write_str("registry document is invalid"),
+            Self::DocumentTooLarge => f.write_str("registry document exceeds size limit"),
         }
     }
 }
@@ -100,6 +163,15 @@ fn valid_key_part(part: &str, allow_slash: bool) -> bool {
                 || byte == b'.'
                 || (allow_slash && byte == b'/')
         })
+}
+
+fn valid_placement_key(raw: &str) -> bool {
+    let parts: Vec<&str> = raw.rsplitn(4, ':').collect();
+    parts.len() == 4
+        && !parts[3].is_empty()
+        && parts[0].parse::<i32>().is_ok()
+        && parts[1].parse::<i32>().is_ok()
+        && parts[2].parse::<i32>().is_ok()
 }
 
 fn valid_text(value: &str, max_len: usize) -> bool {
@@ -122,6 +194,12 @@ impl CustomKey {
             return Err(CustomItemError::InvalidKey);
         };
         if !valid_key_part(namespace, false) || !valid_key_part(path, true) {
+            return Err(CustomItemError::InvalidKey);
+        }
+        if path
+            .split('/')
+            .any(|segment| segment.is_empty() || segment == "." || segment == "..")
+        {
             return Err(CustomItemError::InvalidKey);
         }
         Ok(Self {
@@ -286,20 +364,24 @@ impl CustomItemDefinition {
         if self.custom_model_data < 0 {
             return Err(CustomItemError::InvalidCustomModelData);
         }
+        let mut enchantment_keys = std::collections::BTreeSet::new();
         if self.enchantments.len() > MAX_ENCHANTMENTS
             || self.enchantments.iter().any(|enchantment| {
                 enchantment.level == 0
                     || enchantment.level > 255
                     || CustomKey::parse(&enchantment.key.as_string()).is_err()
+                    || !enchantment_keys.insert(enchantment.key.as_string())
             })
         {
             return Err(CustomItemError::InvalidEnchantment);
         }
+        let mut attribute_keys = std::collections::BTreeSet::new();
         if self.attributes.len() > MAX_ATTRIBUTES
             || self.attributes.iter().any(|attribute| {
                 !attribute.amount.is_finite()
                     || attribute.amount.abs() > 1_000_000.0
                     || CustomKey::parse(&attribute.key.as_string()).is_err()
+                    || !attribute_keys.insert(attribute.key.as_string())
             })
         {
             return Err(CustomItemError::InvalidAttribute);
@@ -384,16 +466,38 @@ pub struct CustomItemsPanelSnapshot {
     pub revision: u64,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct StoredState {
+    #[serde(default)]
+    version: u32,
+    #[serde(default)]
+    items: Vec<CustomItemDefinition>,
+    #[serde(default)]
+    blocks: Vec<CustomBlockDefinition>,
+    #[serde(default)]
+    placed_blocks: BTreeMap<String, String>,
+    #[serde(default)]
+    custom_drops: u64,
+    #[serde(default)]
+    total_reloads: u64,
+}
+
 #[derive(Default)]
 struct CustomItemsState {
+    config: CustomItemsConfig,
     items: BTreeMap<String, CustomItemDefinition>,
     blocks: BTreeMap<String, CustomBlockDefinition>,
+    placed_blocks: BTreeMap<String, String>,
+    custom_drops: u64,
     total_reloads: u64,
     revision: u64,
 }
 
 pub struct CustomItemsService {
     state: Mutex<CustomItemsState>,
+    data_dir: Mutex<Option<PathBuf>>,
+    write_lock: Arc<Mutex<()>>,
+    last_written_revision: Arc<Mutex<u64>>,
 }
 
 impl Default for CustomItemsService {
@@ -713,11 +817,242 @@ impl CustomItemsService {
     pub fn new() -> Self {
         Self {
             state: Mutex::new(CustomItemsState::default()),
+            data_dir: Mutex::new(None),
+            write_lock: Arc::new(Mutex::new(())),
+            last_written_revision: Arc::new(Mutex::new(0)),
         }
     }
 
     fn lock(&self) -> MutexGuard<'_, CustomItemsState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    #[must_use]
+    pub fn config(&self) -> CustomItemsConfig {
+        self.lock().config.clone()
+    }
+
+    pub fn replace_config(&self, config: CustomItemsConfig) {
+        self.lock().config = config.normalized();
+    }
+
+    pub fn reload_config(&self, store: &dyn ConfigStore) -> SdkResult<CustomItemsConfig> {
+        let config = load_config(store)?;
+        self.replace_config(config.clone());
+        Ok(config)
+    }
+
+    pub fn persist_config(&self, store: &dyn ConfigStore) -> SdkResult<()> {
+        save_config(store, &self.config())
+    }
+
+    pub fn set_data_dir(&self, dir: PathBuf) {
+        *self.data_dir.lock().unwrap_or_else(PoisonError::into_inner) = Some(dir);
+    }
+
+    fn state_snapshot(&self) -> Option<(PathBuf, u64, StoredState)> {
+        let dir = self
+            .data_dir
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()?;
+        let state = self.lock();
+        let stored = StoredState {
+            version: STATE_VERSION,
+            items: state.items.values().cloned().collect(),
+            blocks: state.blocks.values().cloned().collect(),
+            placed_blocks: state.placed_blocks.clone(),
+            custom_drops: state.custom_drops,
+            total_reloads: state.total_reloads,
+        };
+        Some((dir, state.revision, stored))
+    }
+
+    pub fn load_state(&self) -> Result<bool, String> {
+        let Some(dir) = self
+            .data_dir
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+        else {
+            return Ok(false);
+        };
+        let path = confined_read_path(&dir, Path::new(STATE_FILE)).map_err(|e| e.to_string())?;
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(err) => return Err(err.to_string()),
+        };
+        let max_bytes = self.config().max_registry_bytes;
+        if bytes.len() > max_bytes {
+            return Err(format!("persisted state exceeds {max_bytes} byte limit"));
+        }
+        let stored: StoredState =
+            serde_json::from_slice(&bytes).map_err(|err| format!("invalid state: {err}"))?;
+        if stored.version != STATE_VERSION {
+            return Err(format!(
+                "unsupported {STATE_FILE} version {} (expected {STATE_VERSION})",
+                stored.version
+            ));
+        }
+        let mut items = BTreeMap::new();
+        for item in stored.items {
+            item.validate().map_err(|err| err.to_string())?;
+            let key = item.key.as_string();
+            if items.contains_key(&key) {
+                return Err(CustomItemError::DuplicateItem.to_string());
+            }
+            items.insert(key, item);
+        }
+        let mut blocks = BTreeMap::new();
+        for block in stored.blocks {
+            block.validate().map_err(|err| err.to_string())?;
+            let key = block.key.as_string();
+            if blocks.contains_key(&key) {
+                return Err(CustomItemError::DuplicateBlock.to_string());
+            }
+            blocks.insert(key, block);
+        }
+        if items.len() > MAX_ITEMS || blocks.len() > MAX_BLOCKS {
+            return Err(CustomItemError::InvalidDocument.to_string());
+        }
+        for block in blocks.values() {
+            if let Some(drop_item) = &block.drop_item
+                && !items.contains_key(&drop_item.as_string())
+            {
+                return Err(CustomItemError::InvalidReference.to_string());
+            }
+        }
+        for (placement, block_key) in &stored.placed_blocks {
+            if !valid_placement_key(placement) || !blocks.contains_key(block_key) {
+                return Err("invalid persisted block placement".to_owned());
+            }
+        }
+        let mut state = self.lock();
+        state.items = items;
+        state.blocks = blocks;
+        state.placed_blocks = stored.placed_blocks;
+        state.custom_drops = stored.custom_drops;
+        state.total_reloads = stored.total_reloads;
+        state.revision = state.revision.saturating_add(1);
+        Ok(true)
+    }
+
+    pub fn persist_state(&self) -> Result<(), String> {
+        let Some((dir, revision, stored)) = self.state_snapshot() else {
+            return Ok(());
+        };
+        let _guard = self
+            .write_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut last = self
+            .last_written_revision
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if revision < *last {
+            return Ok(());
+        }
+        let max_bytes = self.config().max_registry_bytes;
+        let bytes = serde_json::to_vec(&stored).map_err(|err| err.to_string())?;
+        if bytes.len() > max_bytes {
+            return Err(format!("state exceeds {max_bytes} byte limit"));
+        }
+        let path = confined_write_path(&dir, Path::new(STATE_FILE)).map_err(|e| e.to_string())?;
+        atomic_write(&path, &bytes).map_err(|e| e.to_string())?;
+        *last = revision;
+        Ok(())
+    }
+
+    pub fn persist_state_async(&self) {
+        let Some((dir, revision, stored)) = self.state_snapshot() else {
+            return;
+        };
+        let max_bytes = self.config().max_registry_bytes;
+        let write_lock = Arc::clone(&self.write_lock);
+        let last_written = Arc::clone(&self.last_written_revision);
+        std::thread::spawn(move || {
+            let _guard = write_lock.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut last = last_written.lock().unwrap_or_else(PoisonError::into_inner);
+            if revision < *last {
+                return;
+            }
+            let Ok(bytes) = serde_json::to_vec(&stored) else {
+                return;
+            };
+            if bytes.len() > max_bytes {
+                return;
+            }
+            let Ok(path) = confined_write_path(&dir, Path::new(STATE_FILE)) else {
+                return;
+            };
+            if atomic_write(&path, &bytes).is_ok() {
+                *last = revision;
+            }
+        });
+    }
+
+    #[must_use]
+    pub fn placed_block(&self, world: &str, pos: (i32, i32, i32)) -> Option<String> {
+        let key = format!("{world}:{}:{}:{}", pos.0, pos.1, pos.2);
+        self.lock().placed_blocks.get(&key).cloned()
+    }
+
+    #[must_use]
+    pub fn placed_block_count(&self) -> usize {
+        self.lock().placed_blocks.len()
+    }
+
+    #[must_use]
+    pub fn custom_drops(&self) -> u64 {
+        self.lock().custom_drops
+    }
+
+    #[must_use]
+    pub fn registry_summary(&self) -> RegistrySummary {
+        let state = self.lock();
+        let recipes = state
+            .items
+            .values()
+            .filter(|item| item.recipe.is_some())
+            .count();
+        RegistrySummary {
+            items: state.items.len(),
+            blocks: state.blocks.len(),
+            recipes,
+            revision: state.revision,
+        }
+    }
+
+    pub fn record_block_placement(&self, world: &str, pos: (i32, i32, i32), block_key: &str) {
+        let placement = format!("{world}:{}:{}:{}", pos.0, pos.1, pos.2);
+        let mut state = self.lock();
+        state.placed_blocks.insert(placement, block_key.to_owned());
+        state.revision = state.revision.saturating_add(1);
+        drop(state);
+        self.persist_state_async();
+    }
+
+    pub fn remove_block_placement(&self, world: &str, pos: (i32, i32, i32)) -> Option<String> {
+        let placement = format!("{world}:{}:{}:{}", pos.0, pos.1, pos.2);
+        let mut state = self.lock();
+        let removed = state.placed_blocks.remove(&placement);
+        if removed.is_some() {
+            state.revision = state.revision.saturating_add(1);
+        }
+        drop(state);
+        if removed.is_some() {
+            self.persist_state_async();
+        }
+        removed
+    }
+
+    pub fn record_custom_drop(&self) {
+        let mut state = self.lock();
+        state.custom_drops = state.custom_drops.saturating_add(1);
+        state.revision = state.revision.saturating_add(1);
+        drop(state);
+        self.persist_state_async();
     }
 
     pub fn register_item(&self, item: CustomItemDefinition) -> Result<(), CustomItemError> {
@@ -732,6 +1067,8 @@ impl CustomItemsService {
         }
         state.items.insert(key, item);
         state.revision = state.revision.saturating_add(1);
+        drop(state);
+        self.persist_state_async();
         Ok(())
     }
 
@@ -752,6 +1089,8 @@ impl CustomItemsService {
         }
         state.blocks.insert(key, block);
         state.revision = state.revision.saturating_add(1);
+        drop(state);
+        self.persist_state_async();
         Ok(())
     }
 
@@ -833,15 +1172,21 @@ impl CustomItemsService {
         state.items = item_map;
         state.blocks = block_map;
         state.revision = state.revision.saturating_add(1);
-        Ok(RegistrySummary {
+        let summary = RegistrySummary {
             items: state.items.len(),
             blocks: state.blocks.len(),
             recipes,
             revision: state.revision,
-        })
+        };
+        drop(state);
+        self.persist_state_async();
+        Ok(summary)
     }
 
     pub fn load_json(&self, raw: &str) -> Result<RegistrySummary, CustomItemError> {
+        if raw.len() > self.config().max_registry_bytes {
+            return Err(CustomItemError::DocumentTooLarge);
+        }
         let document: RegistryDocument =
             serde_json::from_str(raw).map_err(|_| CustomItemError::InvalidDocument)?;
         self.load_registry(document.items, document.blocks)
@@ -866,12 +1211,15 @@ impl CustomItemsService {
             .values()
             .filter(|item| item.recipe.is_some())
             .count();
-        Ok(RegistrySummary {
+        let summary = RegistrySummary {
             items: state.items.len(),
             blocks: state.blocks.len(),
             recipes,
             revision: state.revision,
-        })
+        };
+        drop(state);
+        self.persist_state_async();
+        Ok(summary)
     }
 
     #[must_use]
@@ -1007,7 +1355,152 @@ fn build_stack(item: &CustomItemDefinition, amount: u8) -> Result<ItemStack, Cus
             .map_err(|_| CustomItemError::InvalidEnchantment)?;
         stack = stack.with_enchantment(key, enchantment.level);
     }
+    for attribute in &item.attributes {
+        let key = NamespacedKey::parse(&attribute.key.as_string())
+            .map_err(|_| CustomItemError::InvalidAttribute)?;
+        let operation = match attribute.operation {
+            AttributeOperation::AddNumber => SdkAttributeOperation::AddNumber,
+            AttributeOperation::AddScalar => SdkAttributeOperation::AddScalar,
+            AttributeOperation::MultiplyScalar1 | AttributeOperation::MultiplyScalar2 => {
+                SdkAttributeOperation::MultiplyScalar1
+            }
+        };
+        let modifier =
+            AttributeModifier::new(key, attribute.amount, operation, EquipmentSlotGroup::Any)
+                .map_err(|_| CustomItemError::InvalidAttribute)?;
+        stack = stack.with_attribute_modifier(modifier);
+    }
+    stack.components.custom_data.set(
+        CUSTOM_ITEM_PDC_KEY.clone(),
+        PdcValue::String(item.key.as_string()),
+    );
     Ok(stack)
+}
+
+fn build_block_stack(
+    block: &CustomBlockDefinition,
+    amount: u8,
+) -> Result<ItemStack, CustomItemError> {
+    let material =
+        MaterialId::parse(&block.base_material).map_err(|_| CustomItemError::InvalidMaterial)?;
+    let mut stack =
+        ItemStack::new(material, amount).map_err(|_| CustomItemError::InvalidDocument)?;
+    stack = stack
+        .with_display_name(Component::text(block.display_name.clone()))
+        .with_custom_model_data(block.custom_model_data);
+    stack.components.custom_data.set(
+        CUSTOM_BLOCK_PDC_KEY.clone(),
+        PdcValue::String(block.key.as_string()),
+    );
+    Ok(stack)
+}
+
+fn identify_custom_item(stack: &ItemStack) -> Option<String> {
+    stack
+        .components
+        .custom_data
+        .get_string(&CUSTOM_ITEM_PDC_KEY)
+        .map(str::to_owned)
+}
+
+fn identify_custom_block(stack: &ItemStack) -> Option<String> {
+    stack
+        .components
+        .custom_data
+        .get_string(&CUSTOM_BLOCK_PDC_KEY)
+        .map(str::to_owned)
+}
+
+fn register_events(ctx: &mut PluginContext<'_>, service: Arc<CustomItemsService>) {
+    let break_service = Arc::clone(&service);
+    ctx.subscribe::<BlockBreakEvent>(EventPriority::Normal, move |event, server| {
+        if event.cancelled {
+            return;
+        }
+        let Some(block_key) = break_service.remove_block_placement(
+            event.world.as_str(),
+            (event.pos.x, event.pos.y, event.pos.z),
+        ) else {
+            return;
+        };
+        event.drop_items = false;
+        let Some(block) = break_service.block(&block_key) else {
+            return;
+        };
+        if let Some(drop_key) = &block.drop_item
+            && let Some(item) = break_service.item(&drop_key.as_string())
+            && let Ok(stack) = build_stack(&item, 1)
+        {
+            let world = event.world.clone();
+            let location = Location::at(
+                world.clone(),
+                f64::from(event.pos.x) + 0.5,
+                f64::from(event.pos.y) + 0.5,
+                f64::from(event.pos.z) + 0.5,
+            );
+            let _ = server.with_world(&world, &mut |level| {
+                let _ = level.drop_item(location.clone(), stack.clone());
+            });
+            break_service.record_custom_drop();
+        }
+    });
+    let place_service = Arc::clone(&service);
+    ctx.subscribe::<BlockPlaceEvent>(EventPriority::Normal, move |event, server| {
+        if event.cancelled {
+            return;
+        }
+        let mut block_key: Option<String> = None;
+        let _ = server.with_player(event.player, &mut |player| {
+            let item = match event.hand {
+                EquipmentSlot::Hand => player.main_hand().cloned(),
+                EquipmentSlot::OffHand => player.off_hand().cloned(),
+                _ => None,
+            };
+            if let Some(item) = item {
+                block_key = identify_custom_block(&item);
+            }
+        });
+        let Some(block_key) = block_key else {
+            return;
+        };
+        let Some(block) = place_service.block(&block_key) else {
+            return;
+        };
+        if block.base_material != event.block.material.to_string() {
+            return;
+        }
+        place_service.record_block_placement(
+            event.world.as_str(),
+            (event.pos.x, event.pos.y, event.pos.z),
+            &block_key,
+        );
+    });
+    let drop_service = Arc::clone(&service);
+    ctx.subscribe::<PlayerDropItemEvent>(EventPriority::Normal, move |event, _server| {
+        if event.cancelled || identify_custom_item(&event.item).is_none() {
+            return;
+        }
+        if drop_service.config().prevent_custom_item_drop {
+            event.cancelled = true;
+        } else {
+            drop_service.record_custom_drop();
+        }
+    });
+}
+
+fn reload_registry(
+    service: &CustomItemsService,
+    server: &mut dyn ServerContext,
+) -> Result<RegistrySummary, CustomItemError> {
+    match service.load_state() {
+        Ok(true) => Ok(service.registry_summary()),
+        Ok(false) => match server.config().load_raw(REGISTRY_FILE) {
+            Ok(Some(raw)) => service.load_json(&raw),
+            Ok(None) => service.reload(),
+            Err(_) => Err(CustomItemError::InvalidDocument),
+        },
+        Err(_) => Err(CustomItemError::InvalidDocument),
+    }
 }
 
 fn handle_citem_command(
@@ -1018,7 +1511,7 @@ fn handle_citem_command(
 ) -> CommandResult {
     match ctx.args.first().map(String::as_str) {
         None => {
-            let usage = format!("{CITEM_PREFIX} Usage: /citem <give|list|reload>");
+            let usage = format!("{CITEM_PREFIX} Usage: /citem <give|giveblock|list|pack|reload>");
             sink.send_message(&usage);
             CommandResult::Usage(usage)
         }
@@ -1106,28 +1599,93 @@ fn handle_citem_command(
             sink.send_message(&message);
             CommandResult::Ok(Some(message))
         }
-        Some("reload") => {
-            let result = match server.config().load_raw(REGISTRY_FILE) {
-                Ok(Some(raw)) => service.load_json(&raw),
-                Ok(None) => service.reload(),
-                Err(_) => Err(CustomItemError::InvalidDocument),
+        Some("giveblock") => {
+            let (Some(player_raw), Some(key_raw)) = (ctx.args.get(1), ctx.args.get(2)) else {
+                let usage =
+                    format!("{CITEM_PREFIX} Usage: /citem giveblock <player> <block> [amount]");
+                sink.send_message(&usage);
+                return CommandResult::Usage(usage);
             };
-            match result {
-                Ok(summary) => {
-                    let message = format!(
-                        "{CITEM_PREFIX} Reloaded registry: {} item(s), {} block(s), {} recipe(s).",
-                        summary.items, summary.blocks, summary.recipes
-                    );
-                    sink.send_message(&message);
-                    CommandResult::Ok(Some(message))
-                }
+            let amount = match ctx.args.get(3) {
+                Some(raw) => match raw.parse::<u8>() {
+                    Ok(value) if (1..=64).contains(&value) => value,
+                    _ => {
+                        let message = format!("{CITEM_PREFIX} Amount must be between 1 and 64.");
+                        sink.send_message(&message);
+                        return CommandResult::Error(message);
+                    }
+                },
+                None => 1,
+            };
+            let Some(target) = resolve_player(server, player_raw) else {
+                let message = format!("{CITEM_PREFIX} Player '{player_raw}' was not found.");
+                sink.send_message(&message);
+                return CommandResult::Error(message);
+            };
+            let Some(block) = service.block(key_raw) else {
+                let message = format!("{CITEM_PREFIX} Custom block '{key_raw}' was not found.");
+                sink.send_message(&message);
+                return CommandResult::Error(message);
+            };
+            let stack = match build_block_stack(&block, amount) {
+                Ok(stack) => stack,
                 Err(err) => {
-                    let message = format!("{CITEM_PREFIX} Reload failed: {err}");
+                    let message = format!("{CITEM_PREFIX} {err}");
                     sink.send_message(&message);
-                    CommandResult::Error(message)
+                    return CommandResult::Error(message);
                 }
+            };
+            let mut outcome: Option<String> = None;
+            let found = server.with_player(target, &mut |player| {
+                if player.inventory_mut().add_item(stack.clone(), 64).is_some() {
+                    outcome = Some("inventory is full".to_owned());
+                }
+            });
+            if !found {
+                let message = format!("{CITEM_PREFIX} Player '{player_raw}' is not online.");
+                sink.send_message(&message);
+                return CommandResult::Error(message);
             }
+            if let Some(reason) = outcome {
+                let message = format!("{CITEM_PREFIX} Could not give block: {reason}.");
+                sink.send_message(&message);
+                return CommandResult::Error(message);
+            }
+            let message = format!(
+                "{CITEM_PREFIX} Gave block {} x{} to {}.",
+                block.key.as_string(),
+                amount,
+                player_raw
+            );
+            sink.send_message(&message);
+            CommandResult::Ok(Some(message))
         }
+        Some("pack") => {
+            let manifest = service.pack_manifest();
+            let message = format!(
+                "{CITEM_PREFIX} Pack format {} with {} file(s), digest={}.",
+                manifest.pack_format,
+                manifest.files.len(),
+                manifest.digest
+            );
+            sink.send_message(&message);
+            CommandResult::Ok(Some(message))
+        }
+        Some("reload") => match reload_registry(service, server) {
+            Ok(summary) => {
+                let message = format!(
+                    "{CITEM_PREFIX} Reloaded registry: {} item(s), {} block(s), {} recipe(s).",
+                    summary.items, summary.blocks, summary.recipes
+                );
+                sink.send_message(&message);
+                CommandResult::Ok(Some(message))
+            }
+            Err(err) => {
+                let message = format!("{CITEM_PREFIX} Reload failed: {err}");
+                sink.send_message(&message);
+                CommandResult::Error(message)
+            }
+        },
         Some(other) => {
             let message = format!("{CITEM_PREFIX} Unknown subcommand '{other}'.");
             sink.send_message(&message);
@@ -1142,7 +1700,39 @@ impl Plugin for SunriseCustomItemsPlugin {
     }
 
     fn on_enable(&mut self, ctx: &mut PluginContext<'_>) -> SdkResult<()> {
-        if let Ok(Some(raw)) = ctx.config().load_raw("registry.json")
+        let config_result = {
+            let store = ctx.config();
+            let loaded = load_config(&store);
+            if !store.exists(CONFIG_PATH) {
+                let config = CustomItemsConfig::default().normalized();
+                save_config(&store, &config)?;
+                Ok(config)
+            } else {
+                loaded
+            }
+        };
+        let config = match config_result {
+            Ok(config) => config,
+            Err(err) => {
+                ctx.logger().warn(
+                    PLUGIN_NAME,
+                    &format!("failed to load config, using defaults: {err}"),
+                );
+                CustomItemsConfig::default().normalized()
+            }
+        };
+        self.service.replace_config(config);
+        self.service.set_data_dir(ctx.data_dir());
+        let loaded_state = match self.service.load_state() {
+            Ok(loaded) => loaded,
+            Err(err) => {
+                ctx.logger()
+                    .warn(PLUGIN_NAME, &format!("failed to load state: {err}"));
+                false
+            }
+        };
+        if !loaded_state
+            && let Ok(Some(raw)) = ctx.config().load_raw(REGISTRY_FILE)
             && let Err(err) = self.service.load_json(&raw)
         {
             ctx.logger()
@@ -1154,31 +1744,52 @@ impl Plugin for SunriseCustomItemsPlugin {
                 .alias("customitems")
                 .permission(ADMIN_PERMISSION)
                 .description("Give and manage custom items and blocks")
-                .usage("/citem <give|list|reload>")
+                .usage("/citem <give|giveblock|list|pack|reload>")
                 .subcommand(
                     CommandSpec::new("give")
                         .arg(ArgSpec::required("player"))
                         .arg(ArgSpec::required("item"))
                         .arg(ArgSpec::optional("amount")),
                 )
+                .subcommand(
+                    CommandSpec::new("giveblock")
+                        .arg(ArgSpec::required("player"))
+                        .arg(ArgSpec::required("block"))
+                        .arg(ArgSpec::optional("amount")),
+                )
                 .subcommand(CommandSpec::new("list"))
+                .subcommand(CommandSpec::new("pack"))
                 .subcommand(CommandSpec::new("reload")),
             Box::new(move |command_ctx, server, sink| {
                 handle_citem_command(&service, command_ctx, server, sink)
             }),
         )?;
+        register_events(ctx, Arc::clone(&self.service));
         ctx.register_service(Arc::clone(&self.service))?;
         ctx.logger().info(PLUGIN_NAME, "enabled");
         Ok(())
     }
 
     fn on_disable(&mut self, ctx: &mut PluginContext<'_>) -> SdkResult<()> {
+        let persist_result = {
+            let store = ctx.config();
+            self.service.persist_config(&store)
+        };
+        if let Err(err) = persist_result {
+            ctx.logger()
+                .warn(PLUGIN_NAME, &format!("failed to persist config: {err}"));
+        }
+        if let Err(err) = self.service.persist_state() {
+            ctx.logger()
+                .warn(PLUGIN_NAME, &format!("failed to persist state: {err}"));
+        }
         ctx.logger().info(PLUGIN_NAME, "disabled");
         Ok(())
     }
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
 
@@ -1429,6 +2040,188 @@ mod tests {
         assert!(delivered);
     }
 
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "sunrise-customitems-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn validation_rejects_traversal_duplicate_attrs_and_bounds_json() {
+        assert!(CustomKey::parse("sunrise:../evil").is_err());
+        assert!(CustomKey::parse("sunrise:a//b").is_err());
+        let mut item = sample_item();
+        item.enchantments.push(item.enchantments[0].clone());
+        assert_eq!(item.validate(), Err(CustomItemError::InvalidEnchantment));
+        let mut item = sample_item();
+        item.attributes.push(item.attributes[0].clone());
+        assert_eq!(item.validate(), Err(CustomItemError::InvalidAttribute));
+        let service = CustomItemsService::new();
+        service.replace_config(CustomItemsConfig {
+            prevent_custom_item_drop: false,
+            max_registry_bytes: 1_024,
+        });
+        let huge = "x".repeat(2_000);
+        assert_eq!(
+            service.load_json(&huge),
+            Err(CustomItemError::DocumentTooLarge)
+        );
+    }
+
+    #[test]
+    fn build_stack_applies_attributes_and_custom_tags() {
+        let item = sample_item();
+        let stack = ok(build_stack(&item, 1));
+        assert_eq!(stack.components.attribute_modifiers.len(), 1);
+        assert_eq!(
+            identify_custom_item(&stack).as_deref(),
+            Some("sunrise:ruby_sword")
+        );
+        let block = sample_block();
+        let block_stack = ok(build_block_stack(&block, 2));
+        assert_eq!(block_stack.amount, 2);
+        assert_eq!(
+            identify_custom_block(&block_stack).as_deref(),
+            Some("sunrise:ruby_block")
+        );
+    }
+
+    #[test]
+    fn crash_restart_restores_registry_placements_and_drops() {
+        let dir = temp_dir("restart");
+        let service = CustomItemsService::new();
+        service.set_data_dir(dir.clone());
+        ok(service.register_item(sample_item()));
+        ok(service.register_block(sample_block()));
+        service.record_block_placement("world", (1, 64, -2), "sunrise:ruby_block");
+        service.record_custom_drop();
+        service.persist_state().expect("persist");
+
+        let restarted = CustomItemsService::new();
+        restarted.set_data_dir(dir.clone());
+        assert!(ok(restarted.load_state()));
+        assert!(restarted.item("sunrise:ruby_sword").is_some());
+        assert!(
+            restarted.placed_block("world", (1, 64, -2)).as_deref() == Some("sunrise:ruby_block")
+        );
+        assert_eq!(restarted.custom_drops(), 1);
+        assert_eq!(restarted.registry_summary().recipes, 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn block_and_drop_hooks_track_placement_and_custom_drops() {
+        use sunrise_plugin_sdk::event::dispatch_event;
+        use sunrise_plugin_sdk::events::block::{BlockBreakEvent, BlockPlaceEvent};
+        use sunrise_plugin_sdk::events::player::PlayerDropItemEvent;
+        use sunrise_plugin_sdk::item::MaterialId;
+        use sunrise_plugin_sdk::spatial::BlockPos;
+        use sunrise_plugin_sdk::world::BlockState;
+
+        let dir = temp_dir("hooks");
+        let mut host = LiveServerHost::new();
+        host.server_mut().set_data_dir(dir.clone());
+        let world = ok(sunrise_plugin_sdk::identity::WorldId::new("world"));
+        host.server_mut().add_world({
+            use sunrise_plugin_sdk::world::MockWorld;
+            MockWorld::new(world.clone())
+        });
+        let plugin_player = PlayerId::new(1);
+        host.server_mut().add_player(MockPlayer::new(
+            plugin_player,
+            "Steve",
+            Location::at(world.clone(), 0.0, 64.0, 0.0),
+        ));
+        let plugin = SunriseCustomItemsPlugin::new();
+        let service = plugin.service();
+        let mut manager = PluginManager::new();
+        assert!(manager.register(Box::new(plugin)).is_ok());
+        assert!(manager.enable_plugin(PLUGIN_NAME, &mut host).is_ok());
+        ok(service.register_item(sample_item()));
+        ok(service.register_block(sample_block()));
+        let block_stack = ok(build_block_stack(
+            &ok(service.block("sunrise:ruby_block").ok_or("block")),
+            1,
+        ));
+        assert!(host.server_mut().with_player(plugin_player, &mut |player| {
+            let _ = player.set_main_hand(Some(block_stack.clone()));
+        }));
+        let pos = BlockPos::new(0, 64, 0);
+        let mut place = BlockPlaceEvent {
+            pos,
+            world: world.clone(),
+            block: BlockState::new(MaterialId::vanilla("diamond_block")),
+            replaced_state: BlockState::air(),
+            player: plugin_player,
+            hand: EquipmentSlot::Hand,
+            cancelled: false,
+        };
+        ok(dispatch_event(&mut host, &mut place));
+        assert_eq!(
+            service.placed_block("world", (0, 64, 0)).as_deref(),
+            Some("sunrise:ruby_block")
+        );
+        let mut brk = BlockBreakEvent {
+            pos,
+            world: world.clone(),
+            block: BlockState::new(MaterialId::vanilla("diamond_block")),
+            player: plugin_player,
+            drop_items: true,
+            exp_to_drop: 0,
+            cancelled: false,
+        };
+        ok(dispatch_event(&mut host, &mut brk));
+        assert!(!brk.drop_items);
+        assert!(service.placed_block("world", (0, 64, 0)).is_none());
+        assert_eq!(service.custom_drops(), 1);
+        let item_stack = ok(build_stack(&sample_item(), 1));
+        let mut drop = PlayerDropItemEvent {
+            player: plugin_player,
+            item: item_stack.clone(),
+            cancelled: false,
+        };
+        ok(dispatch_event(&mut host, &mut drop));
+        assert!(!drop.cancelled);
+        assert_eq!(service.custom_drops(), 2);
+        service.replace_config(CustomItemsConfig {
+            prevent_custom_item_drop: true,
+            ..CustomItemsConfig::default()
+        });
+        let mut blocked_drop = PlayerDropItemEvent {
+            player: plugin_player,
+            item: item_stack,
+            cancelled: false,
+        };
+        ok(dispatch_event(&mut host, &mut blocked_drop));
+        assert!(blocked_drop.cancelled);
+        assert_eq!(service.custom_drops(), 2);
+        assert!(manager.disable_plugin(PLUGIN_NAME, &mut host).is_ok());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn config_round_trip_is_normalized() {
+        use sunrise_plugin_sdk::config::MemoryConfigStore;
+
+        let store = MemoryConfigStore::new();
+        let config = CustomItemsConfig {
+            prevent_custom_item_drop: true,
+            max_registry_bytes: 1,
+        };
+        let normalized = config.clone().normalized();
+        assert_eq!(normalized.max_registry_bytes, 1_024);
+        ok(save_config(&store, &config));
+        assert_eq!(ok(load_config(&store)), normalized);
+    }
+
     #[test]
     fn snapshot_json_and_lifecycle() {
         let service = CustomItemsService::new();
@@ -1461,7 +2254,9 @@ mod tests {
             assert!(!descriptor.contains(secret));
         }
 
+        let dir = temp_dir("lifecycle");
         let mut host = LiveServerHost::new();
+        host.server_mut().set_data_dir(dir.clone());
         let mut manager = PluginManager::new();
         assert!(
             manager
@@ -1471,5 +2266,6 @@ mod tests {
         assert!(manager.enable_plugin(PLUGIN_NAME, &mut host).is_ok());
         assert_eq!(manager.state(PLUGIN_NAME), Some(&PluginState::Enabled));
         assert!(manager.disable_plugin(PLUGIN_NAME, &mut host).is_ok());
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
