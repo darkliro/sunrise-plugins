@@ -30,10 +30,12 @@ pub const PLUGIN_NAME: &str = "sunrise-anticheat";
 pub const AC_PREFIX: &str = "[Anticheat]";
 pub const ADMIN_PERMISSION: &str = "sunrise.anticheat.admin";
 pub const STAFF_PERMISSION: &str = "sunrise.anticheat.staff";
+pub const EXEMPT_PERMISSION: &str = "sunrise.anticheat.exempt";
 pub const CONFIG_PATH: &str = "anticheat.toml";
 pub const STATE_FILE: &str = "anticheat-state.json";
 const STATE_VERSION: u32 = 1;
 pub const MAX_AUDIT_ENTRIES: usize = 128;
+pub const MAX_REPLAY_ENTRIES: usize = 512;
 pub const MAX_MONITORED_PLAYERS: usize = 4_096;
 pub const MAX_PENDING_ALERTS: usize = 256;
 pub const DEFAULT_MAX_SPEED_BPS: f64 = 7.5;
@@ -49,6 +51,10 @@ pub const DEFAULT_KICK_AT: u32 = 10;
 pub const DEFAULT_BAN_AT: u32 = 20;
 pub const DEFAULT_DECAY_INTERVAL_MS: u64 = 10_000;
 pub const DEFAULT_DECAY_AMOUNT: u32 = 1;
+pub const DEFAULT_REFERENCE_TPS: f64 = 20.0;
+pub const DEFAULT_MAX_LAG_MULTIPLIER: f64 = 1.5;
+pub const DEFAULT_PING_GRACE_MS: u32 = 150;
+pub const DEFAULT_MAX_PHASE_DISTANCE: f64 = 0.25;
 
 fn current_millis() -> u64 {
     SystemTime::now()
@@ -120,6 +126,8 @@ pub enum CheckKind {
     Reach,
     Killaura,
     AutoClicker,
+    Jesus,
+    Phase,
 }
 
 impl CheckKind {
@@ -134,6 +142,8 @@ impl CheckKind {
             Self::Reach => "reach",
             Self::Killaura => "killaura",
             Self::AutoClicker => "autoclicker",
+            Self::Jesus => "jesus",
+            Self::Phase => "phase",
         }
     }
 
@@ -148,6 +158,8 @@ impl CheckKind {
             "reach" => Some(Self::Reach),
             "killaura" | "kill_aura" | "angle" => Some(Self::Killaura),
             "autoclicker" | "auto_clicker" | "cps" => Some(Self::AutoClicker),
+            "jesus" | "water_walk" | "waterwalk" => Some(Self::Jesus),
+            "phase" | "clip" | "noclip" => Some(Self::Phase),
             _ => None,
         }
     }
@@ -156,7 +168,13 @@ impl CheckKind {
     pub const fn is_movement(self) -> bool {
         matches!(
             self,
-            Self::Speed | Self::Fly | Self::NoFall | Self::Timer | Self::PacketFlood
+            Self::Speed
+                | Self::Fly
+                | Self::NoFall
+                | Self::Timer
+                | Self::PacketFlood
+                | Self::Jesus
+                | Self::Phase
         )
     }
 
@@ -164,7 +182,12 @@ impl CheckKind {
     pub const fn weight(self) -> u32 {
         match self {
             Self::Speed | Self::Timer | Self::PacketFlood => 1,
-            Self::Fly | Self::NoFall | Self::Reach | Self::AutoClicker => 2,
+            Self::Fly
+            | Self::NoFall
+            | Self::Reach
+            | Self::AutoClicker
+            | Self::Jesus
+            | Self::Phase => 2,
             Self::Killaura => 3,
         }
     }
@@ -179,10 +202,14 @@ impl CheckKind {
             Self::Reach => 5,
             Self::Killaura => 6,
             Self::AutoClicker => 7,
+            Self::Jesus => 8,
+            Self::Phase => 9,
         }
     }
 
-    const ALL: [Self; 8] = [
+    pub const COUNT: usize = 10;
+
+    const ALL: [Self; Self::COUNT] = [
         Self::Speed,
         Self::Fly,
         Self::NoFall,
@@ -191,6 +218,8 @@ impl CheckKind {
         Self::Reach,
         Self::Killaura,
         Self::AutoClicker,
+        Self::Jesus,
+        Self::Phase,
     ];
 }
 
@@ -210,6 +239,11 @@ pub struct AnticheatConfig {
     pub ban_at: u32,
     pub decay_interval_ms: u64,
     pub decay_amount: u32,
+    pub lag_compensation: bool,
+    pub reference_tps: f64,
+    pub max_lag_multiplier: f64,
+    pub ping_grace_ms: u32,
+    pub max_phase_distance: f64,
 }
 
 impl Default for AnticheatConfig {
@@ -228,6 +262,11 @@ impl Default for AnticheatConfig {
             ban_at: DEFAULT_BAN_AT,
             decay_interval_ms: DEFAULT_DECAY_INTERVAL_MS,
             decay_amount: DEFAULT_DECAY_AMOUNT,
+            lag_compensation: true,
+            reference_tps: DEFAULT_REFERENCE_TPS,
+            max_lag_multiplier: DEFAULT_MAX_LAG_MULTIPLIER,
+            ping_grace_ms: DEFAULT_PING_GRACE_MS,
+            max_phase_distance: DEFAULT_MAX_PHASE_DISTANCE,
         }
     }
 }
@@ -253,6 +292,14 @@ impl AnticheatConfig {
             && self.warn_at > 0
             && self.warn_at < self.kick_at
             && self.kick_at < self.ban_at
+            && self.reference_tps.is_finite()
+            && self.reference_tps > 0.0
+            && self.max_lag_multiplier.is_finite()
+            && (1.0..=10.0).contains(&self.max_lag_multiplier)
+            && self.ping_grace_ms > 0
+            && self.ping_grace_ms <= 10_000
+            && self.max_phase_distance.is_finite()
+            && (0.0..=10.0).contains(&self.max_phase_distance)
     }
 }
 
@@ -268,6 +315,10 @@ pub struct MovementObservation {
     pub timer_packets: u32,
     pub timer_window_ms: u64,
     pub exempt: bool,
+    pub tps: f64,
+    pub ping_ms: u32,
+    pub on_water_surface: bool,
+    pub phase_distance: f64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -277,6 +328,65 @@ pub struct CombatObservation {
     pub clicks: u32,
     pub window_ms: u64,
     pub exempt: bool,
+    pub ping_ms: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MovementSnapshot {
+    pub horizontal_distance: f64,
+    pub delta_ms: u64,
+    pub airborne_ticks: u32,
+    pub fall_distance: f64,
+    pub tps: f64,
+    pub ping_ms: u32,
+    pub on_water_surface: bool,
+    pub phase_distance: f64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CombatSnapshot {
+    pub distance: f64,
+    pub angle_deg: f64,
+    pub clicks: u32,
+    pub window_ms: u64,
+    pub ping_ms: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ReplayEntry {
+    pub timestamp_ms: u64,
+    pub player: u128,
+    pub name: String,
+    pub source: String,
+    pub checks: Vec<CheckKind>,
+    pub vl: u32,
+    pub added_vl: u32,
+    pub decayed_vl: u32,
+    pub action: Option<ProgressiveAction>,
+    pub alerted: bool,
+    #[serde(default)]
+    pub movement: Option<MovementSnapshot>,
+    #[serde(default)]
+    pub combat: Option<CombatSnapshot>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct CheckCount {
+    pub check: CheckKind,
+    pub count: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct PlayerProfileView {
+    pub player: u128,
+    pub name: String,
+    pub vl: u32,
+    pub highest_action: Option<ProgressiveAction>,
+    pub total_events: u64,
+    pub last_violation_ms: u64,
+    pub last_decay_ms: u64,
+    pub check_counts: Vec<CheckCount>,
+    pub recent_replay: Vec<ReplayEntry>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -306,7 +416,7 @@ impl ProgressiveAction {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AlertRecord {
     pub player: u128,
     pub name: String,
@@ -358,6 +468,8 @@ struct StoredPlayer {
     last_decay_ms: u64,
     highest_action: u8,
     total_events: u64,
+    #[serde(default)]
+    check_counts: Vec<u64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -367,9 +479,11 @@ struct StoredState {
     #[serde(default)]
     players: Vec<StoredPlayer>,
     #[serde(default)]
-    check_counts: [u64; 8],
+    check_counts: Vec<u64>,
     #[serde(default)]
     alerts_enabled: bool,
+    #[serde(default)]
+    pending_alerts: Vec<AlertRecord>,
     #[serde(default)]
     total_decays: u64,
     #[serde(default)]
@@ -380,9 +494,11 @@ struct StoredState {
     bans_issued: u64,
     #[serde(default)]
     audit_log: Vec<AuditEntry>,
+    #[serde(default)]
+    replay_log: Vec<ReplayEntry>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct AnticheatPanelSnapshot {
     pub plugin: String,
     pub monitored_players: usize,
@@ -396,6 +512,8 @@ pub struct AnticheatPanelSnapshot {
     pub alerts_enabled: bool,
     pub pending_alerts: usize,
     pub audit_entries: usize,
+    pub replay_entries: usize,
+    pub server_tps: f64,
     pub revision: u64,
 }
 
@@ -407,6 +525,7 @@ struct PlayerState {
     last_decay_ms: u64,
     highest_action: u8,
     total_events: u64,
+    check_counts: [u64; CheckKind::COUNT],
 }
 
 #[derive(Clone, Debug, Default)]
@@ -420,15 +539,17 @@ struct Activity {
 struct AnticheatState {
     config: AnticheatConfig,
     players: BTreeMap<PlayerId, PlayerState>,
-    check_counts: [u64; 8],
+    check_counts: [u64; CheckKind::COUNT],
     pending_alerts: Vec<AlertRecord>,
     audit_log: Vec<AuditEntry>,
+    replay_log: Vec<ReplayEntry>,
     activity: BTreeMap<PlayerId, Activity>,
     alerts_enabled: bool,
     total_decays: u64,
     warnings_issued: u64,
     kicks_issued: u64,
     bans_issued: u64,
+    server_tps: f64,
     revision: u64,
 }
 
@@ -437,15 +558,17 @@ impl Default for AnticheatState {
         Self {
             config: AnticheatConfig::default(),
             players: BTreeMap::new(),
-            check_counts: [0; 8],
+            check_counts: [0; CheckKind::COUNT],
             pending_alerts: Vec::new(),
             audit_log: Vec::new(),
+            replay_log: Vec::new(),
             activity: BTreeMap::new(),
             alerts_enabled: true,
             total_decays: 0,
             warnings_issued: 0,
             kicks_issued: 0,
             bans_issued: 0,
+            server_tps: DEFAULT_REFERENCE_TPS,
             revision: 0,
         }
     }
@@ -469,8 +592,95 @@ fn valid_name(name: &str) -> bool {
     !trimmed.is_empty() && trimmed.chars().count() <= 32 && !trimmed.chars().any(char::is_control)
 }
 
+fn player_is_exempt(server: &mut dyn ServerContext, player: PlayerId) -> bool {
+    let mut exempt = false;
+    let _ = server.with_player(player, &mut |p| {
+        exempt = p.has_permission(EXEMPT_PERMISSION);
+    });
+    exempt
+}
+
 fn non_negative_finite(value: f64) -> bool {
     value.is_finite() && value >= 0.0
+}
+
+fn movement_compensation_multiplier(config: &AnticheatConfig, tps: f64, ping_ms: u32) -> f64 {
+    if !config.lag_compensation {
+        return 1.0;
+    }
+    let effective_tps = if tps.is_finite() && tps > 0.0 {
+        tps
+    } else {
+        config.reference_tps
+    };
+    let tps_factor = (config.reference_tps / effective_tps).clamp(1.0, config.max_lag_multiplier);
+    let ping_norm = (f64::from(ping_ms) / f64::from(config.ping_grace_ms.max(1))).clamp(0.0, 1.0);
+    let ping_factor = 1.0 + ping_norm * (config.max_lag_multiplier - 1.0);
+    tps_factor
+        .max(ping_factor)
+        .clamp(1.0, config.max_lag_multiplier)
+}
+
+fn combat_compensation_multiplier(config: &AnticheatConfig, ping_ms: u32) -> f64 {
+    if !config.lag_compensation {
+        return 1.0;
+    }
+    let ping_norm = (f64::from(ping_ms) / f64::from(config.ping_grace_ms.max(1))).clamp(0.0, 1.0);
+    1.0 + ping_norm * (config.max_lag_multiplier - 1.0) * 0.5
+}
+
+fn material_path(material: &str) -> &str {
+    material.split_once(':').map_or(material, |(_, path)| path)
+}
+
+fn is_water_material(material: &str) -> bool {
+    matches!(material_path(material), "water" | "bubble_column")
+}
+
+fn is_solid_material(material: &str) -> bool {
+    let path = material_path(material);
+    if matches!(
+        path,
+        "air"
+            | "cave_air"
+            | "void_air"
+            | "water"
+            | "lava"
+            | "bubble_column"
+            | "short_grass"
+            | "tall_grass"
+            | "fern"
+            | "large_fern"
+            | "dead_bush"
+            | "seagrass"
+            | "tall_seagrass"
+            | "kelp"
+            | "kelp_plant"
+            | "sugar_cane"
+            | "vine"
+            | "glow_lichen"
+            | "moss_carpet"
+            | "snow"
+            | "torch"
+            | "wall_torch"
+            | "redstone_wire"
+            | "rail"
+            | "lever"
+            | "fire"
+            | "soul_fire"
+            | "nether_portal"
+            | "end_portal"
+    ) {
+        return false;
+    }
+    !path.ends_with("_sapling")
+        && !path.ends_with("_flower")
+        && !path.ends_with("_tulip")
+        && !path.ends_with("_button")
+        && !path.ends_with("_pressure_plate")
+        && !path.ends_with("_sign")
+        && !path.ends_with("_banner")
+        && !path.ends_with("_carpet")
 }
 
 impl AnticheatService {
@@ -538,15 +748,18 @@ impl AnticheatService {
                     last_decay_ms: entry.last_decay_ms,
                     highest_action: entry.highest_action,
                     total_events: entry.total_events,
+                    check_counts: entry.check_counts.to_vec(),
                 })
                 .collect(),
-            check_counts: state.check_counts,
+            check_counts: state.check_counts.to_vec(),
             alerts_enabled: state.alerts_enabled,
+            pending_alerts: state.pending_alerts.clone(),
             total_decays: state.total_decays,
             warnings_issued: state.warnings_issued,
             kicks_issued: state.kicks_issued,
             bans_issued: state.bans_issued,
             audit_log: state.audit_log.clone(),
+            replay_log: state.replay_log.clone(),
         };
         Some((dir, state.revision, stored))
     }
@@ -576,6 +789,8 @@ impl AnticheatService {
         }
         if stored.players.len() > MAX_MONITORED_PLAYERS
             || stored.audit_log.len() > MAX_AUDIT_ENTRIES
+            || stored.pending_alerts.len() > MAX_PENDING_ALERTS
+            || stored.replay_log.len() > MAX_REPLAY_ENTRIES
         {
             return Err("persisted anticheat limits exceeded".to_owned());
         }
@@ -583,6 +798,10 @@ impl AnticheatService {
         for entry in stored.players {
             if !valid_name(&entry.name) || entry.highest_action > 3 {
                 return Err("invalid persisted player state".to_owned());
+            }
+            let mut player_counts = [0u64; CheckKind::COUNT];
+            for (index, value) in entry.check_counts.iter().take(CheckKind::COUNT).enumerate() {
+                player_counts[index] = *value;
             }
             players.insert(
                 entry.player,
@@ -593,19 +812,30 @@ impl AnticheatService {
                     last_decay_ms: entry.last_decay_ms,
                     highest_action: entry.highest_action,
                     total_events: entry.total_events,
+                    check_counts: player_counts,
                 },
             );
         }
+        let mut check_counts = [0u64; CheckKind::COUNT];
+        for (index, value) in stored
+            .check_counts
+            .iter()
+            .take(CheckKind::COUNT)
+            .enumerate()
+        {
+            check_counts[index] = *value;
+        }
         let mut state = self.lock();
         state.players = players;
-        state.check_counts = stored.check_counts;
+        state.check_counts = check_counts;
         state.alerts_enabled = stored.alerts_enabled;
+        state.pending_alerts = stored.pending_alerts;
         state.total_decays = stored.total_decays;
         state.warnings_issued = stored.warnings_issued;
         state.kicks_issued = stored.kicks_issued;
         state.bans_issued = stored.bans_issued;
         state.audit_log = stored.audit_log;
-        state.pending_alerts.clear();
+        state.replay_log = stored.replay_log;
         state.activity.clear();
         state.revision = state.revision.saturating_add(1);
         Ok(true)
@@ -672,12 +902,29 @@ impl AnticheatService {
         Ok(())
     }
 
+    pub fn set_server_tps(&self, tps: f64) -> Result<(), AnticheatError> {
+        if !tps.is_finite() || tps <= 0.0 {
+            return Err(AnticheatError::InvalidObservation);
+        }
+        let mut state = self.lock();
+        state.server_tps = tps;
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn server_tps(&self) -> f64 {
+        self.lock().server_tps
+    }
+
     pub fn evaluate_movement(
         &self,
         observation: &MovementObservation,
     ) -> Result<Vec<CheckKind>, AnticheatError> {
         if !non_negative_finite(observation.horizontal_distance)
             || !non_negative_finite(observation.fall_distance)
+            || !non_negative_finite(observation.phase_distance)
+            || !observation.tps.is_finite()
+            || observation.tps < 0.0
         {
             return Err(AnticheatError::InvalidObservation);
         }
@@ -685,29 +932,47 @@ impl AnticheatService {
             return Ok(Vec::new());
         }
         let config = self.lock().config.clone();
+        let multiplier =
+            movement_compensation_multiplier(&config, observation.tps, observation.ping_ms);
         let mut violations = Vec::new();
         if observation.delta_ms > 0 {
             let speed = observation.horizontal_distance * 1000.0 / observation.delta_ms as f64;
-            if speed > config.max_speed_bps {
+            if speed > config.max_speed_bps * multiplier {
                 violations.push(CheckKind::Speed);
             }
         }
-        if observation.airborne_ticks > config.max_airborne_ticks {
+        let max_airborne = (f64::from(config.max_airborne_ticks) * multiplier).ceil() as u32;
+        if observation.airborne_ticks > max_airborne {
             violations.push(CheckKind::Fly);
         }
-        if observation.client_on_ground && observation.fall_distance >= config.min_fall_distance {
+        if observation.client_on_ground && observation.on_water_surface {
+            violations.push(CheckKind::Jesus);
+        }
+        if observation.client_on_ground
+            && observation.fall_distance >= config.min_fall_distance * multiplier
+        {
             violations.push(CheckKind::NoFall);
         }
+        if observation.phase_distance > config.max_phase_distance * multiplier {
+            violations.push(CheckKind::Phase);
+        }
         if observation.timer_window_ms > 0 {
-            let expected = (observation.timer_window_ms / 50).max(1) as f64;
-            let threshold = expected * config.max_timer_ratio;
+            let effective_tps = if observation.tps > 0.0 {
+                observation.tps
+            } else {
+                config.reference_tps
+            };
+            let expected = (observation.timer_window_ms as f64 / 50.0)
+                * (effective_tps / config.reference_tps);
+            let expected = expected.max(1.0);
+            let threshold = expected * config.max_timer_ratio * multiplier;
             if f64::from(observation.timer_packets) > threshold {
                 violations.push(CheckKind::Timer);
             }
         }
         if observation.window_ms > 0 {
             let rate = f64::from(observation.packets) * 1000.0 / observation.window_ms as f64;
-            if rate > config.max_packets_per_sec {
+            if rate > config.max_packets_per_sec * multiplier {
                 violations.push(CheckKind::PacketFlood);
             }
         }
@@ -726,20 +991,35 @@ impl AnticheatService {
             return Ok(Vec::new());
         }
         let config = self.lock().config.clone();
+        let multiplier = combat_compensation_multiplier(&config, observation.ping_ms);
         let mut violations = Vec::new();
-        if observation.distance > config.max_reach {
+        if observation.distance > config.max_reach * multiplier {
             violations.push(CheckKind::Reach);
         }
+        let cps = if observation.window_ms > 0 {
+            f64::from(observation.clicks) * 1000.0 / observation.window_ms as f64
+        } else {
+            0.0
+        };
         if observation.angle_deg > config.max_killaura_angle_deg {
             violations.push(CheckKind::Killaura);
         }
-        if observation.window_ms > 0 {
-            let cps = f64::from(observation.clicks) * 1000.0 / observation.window_ms as f64;
-            if cps > config.max_cps {
-                violations.push(CheckKind::AutoClicker);
-            }
+        if observation.window_ms > 0 && cps > config.max_cps {
+            violations.push(CheckKind::AutoClicker);
+        }
+        if !violations.contains(&CheckKind::Killaura)
+            && observation.angle_deg > config.max_killaura_angle_deg * 0.8
+            && cps > config.max_cps * 0.8
+        {
+            violations.push(CheckKind::Killaura);
         }
         Ok(violations)
+    }
+
+    #[must_use]
+    pub fn compensation_multiplier(&self, tps: f64, ping_ms: u32) -> f64 {
+        let config = self.lock().config.clone();
+        movement_compensation_multiplier(&config, tps, ping_ms)
     }
 
     pub fn observe_movement(
@@ -750,7 +1030,25 @@ impl AnticheatService {
         now_ms: u64,
     ) -> Result<ViolationOutcome, AnticheatError> {
         let checks = self.evaluate_movement(observation)?;
-        self.record_violations(player, name, &checks, now_ms)
+        let snapshot = MovementSnapshot {
+            horizontal_distance: observation.horizontal_distance,
+            delta_ms: observation.delta_ms,
+            airborne_ticks: observation.airborne_ticks,
+            fall_distance: observation.fall_distance,
+            tps: observation.tps,
+            ping_ms: observation.ping_ms,
+            on_water_surface: observation.on_water_surface,
+            phase_distance: observation.phase_distance,
+        };
+        self.record_violations_internal(
+            player,
+            name,
+            &checks,
+            now_ms,
+            "movement",
+            Some(snapshot),
+            None,
+        )
     }
 
     pub fn observe_combat(
@@ -761,7 +1059,22 @@ impl AnticheatService {
         now_ms: u64,
     ) -> Result<ViolationOutcome, AnticheatError> {
         let checks = self.evaluate_combat(observation)?;
-        self.record_violations(player, name, &checks, now_ms)
+        let snapshot = CombatSnapshot {
+            distance: observation.distance,
+            angle_deg: observation.angle_deg,
+            clicks: observation.clicks,
+            window_ms: observation.window_ms,
+            ping_ms: observation.ping_ms,
+        };
+        self.record_violations_internal(
+            player,
+            name,
+            &checks,
+            now_ms,
+            "combat",
+            None,
+            Some(snapshot),
+        )
     }
 
     pub fn record_violations(
@@ -770,6 +1083,20 @@ impl AnticheatService {
         name: &str,
         checks: &[CheckKind],
         now_ms: u64,
+    ) -> Result<ViolationOutcome, AnticheatError> {
+        self.record_violations_internal(player, name, checks, now_ms, "violation", None, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_violations_internal(
+        &self,
+        player: PlayerId,
+        name: &str,
+        checks: &[CheckKind],
+        now_ms: u64,
+        source: &str,
+        movement: Option<MovementSnapshot>,
+        combat: Option<CombatSnapshot>,
     ) -> Result<ViolationOutcome, AnticheatError> {
         if !valid_name(name) {
             return Err(AnticheatError::InvalidName);
@@ -789,6 +1116,7 @@ impl AnticheatService {
                 last_decay_ms: now_ms,
                 highest_action: 0,
                 total_events: 0,
+                check_counts: [0; CheckKind::COUNT],
             });
             entry.name = name.to_owned();
             let mut decayed = 0u32;
@@ -810,6 +1138,10 @@ impl AnticheatService {
                 entry.vl = entry.vl.saturating_add(added_vl);
                 entry.last_violation_ms = now_ms;
                 entry.total_events = entry.total_events.saturating_add(checks.len() as u64);
+                for check in checks {
+                    entry.check_counts[check.index()] =
+                        entry.check_counts[check.index()].saturating_add(1);
+                }
                 let desired_rank = if entry.vl >= config.ban_at {
                     ProgressiveAction::Ban.rank()
                 } else if entry.vl >= config.kick_at {
@@ -831,7 +1163,7 @@ impl AnticheatService {
             }
             (entry.vl, entry.name.clone(), action, decayed)
         };
-        let mut alerted = false;
+        let alerted = !checks.is_empty() && alerts_enabled;
         if decayed > 0 {
             state.total_decays = state.total_decays.saturating_add(u64::from(decayed));
         }
@@ -852,6 +1184,23 @@ impl AnticheatService {
                 state.check_counts[check.index()] =
                     state.check_counts[check.index()].saturating_add(1);
             }
+            if state.replay_log.len() >= MAX_REPLAY_ENTRIES {
+                state.replay_log.remove(0);
+            }
+            state.replay_log.push(ReplayEntry {
+                timestamp_ms: now_ms,
+                player: player.0,
+                name: player_name.clone(),
+                source: source.to_owned(),
+                checks: checks.to_vec(),
+                vl,
+                added_vl,
+                decayed_vl: decayed,
+                action,
+                alerted,
+                movement,
+                combat,
+            });
             state.revision = state.revision.saturating_add(1);
         }
         if !checks.is_empty() && alerts_enabled {
@@ -867,7 +1216,6 @@ impl AnticheatService {
                 state.pending_alerts.remove(0);
             }
             state.pending_alerts.push(alert);
-            alerted = true;
         }
         drop(state);
         if !checks.is_empty() {
@@ -938,6 +1286,83 @@ impl AnticheatService {
             highest_action,
             total_events: entry.total_events,
         })
+    }
+
+    #[must_use]
+    pub fn player_profile(&self, player: PlayerId) -> Option<PlayerProfileView> {
+        let state = self.lock();
+        let entry = state.players.get(&player)?;
+        let highest_action = match entry.highest_action {
+            1 => Some(ProgressiveAction::Warn),
+            2 => Some(ProgressiveAction::Kick),
+            3 => Some(ProgressiveAction::Ban),
+            _ => None,
+        };
+        let check_counts = CheckKind::ALL
+            .into_iter()
+            .map(|check| CheckCount {
+                check,
+                count: entry.check_counts[check.index()],
+            })
+            .collect();
+        let mut recent_replay: Vec<ReplayEntry> = state
+            .replay_log
+            .iter()
+            .filter(|entry| entry.player == player.0)
+            .cloned()
+            .collect();
+        if recent_replay.len() > 20 {
+            recent_replay = recent_replay.split_off(recent_replay.len() - 20);
+        }
+        Some(PlayerProfileView {
+            player: player.0,
+            name: entry.name.clone(),
+            vl: entry.vl,
+            highest_action,
+            total_events: entry.total_events,
+            last_violation_ms: entry.last_violation_ms,
+            last_decay_ms: entry.last_decay_ms,
+            check_counts,
+            recent_replay,
+        })
+    }
+
+    #[must_use]
+    pub fn replay_log(&self) -> Vec<ReplayEntry> {
+        self.lock().replay_log.clone()
+    }
+
+    #[must_use]
+    pub fn export_replay_json(&self) -> String {
+        let entries = self.replay_log();
+        serde_json::to_string(&serde_json::json!({
+            "plugin": PLUGIN_NAME,
+            "entries": entries,
+        }))
+        .unwrap_or_else(|_| "{}".to_owned())
+    }
+
+    #[must_use]
+    pub fn export_alerts_json(&self) -> String {
+        let alerts = self.pending_alerts();
+        serde_json::to_string(&serde_json::json!({
+            "plugin": PLUGIN_NAME,
+            "alerts_enabled": self.alerts_enabled(),
+            "alerts": alerts,
+        }))
+        .unwrap_or_else(|_| "{}".to_owned())
+    }
+
+    #[must_use]
+    pub fn export_log_json(&self) -> String {
+        let state = self.lock();
+        serde_json::to_string(&serde_json::json!({
+            "plugin": PLUGIN_NAME,
+            "replay": &state.replay_log,
+            "alerts": &state.pending_alerts,
+            "audit": &state.audit_log,
+        }))
+        .unwrap_or_else(|_| "{}".to_owned())
     }
 
     pub fn decay_player(&self, player: PlayerId, now_ms: u64) -> u32 {
@@ -1128,7 +1553,11 @@ impl AnticheatService {
         observation: &MovementObservation,
         now_ms: u64,
     ) -> Result<ViolationOutcome, AnticheatError> {
-        let outcome = self.observe_movement(player, name, observation, now_ms)?;
+        let mut effective = observation.clone();
+        if player_is_exempt(server, player) {
+            effective.exempt = true;
+        }
+        let outcome = self.observe_movement(player, name, &effective, now_ms)?;
         if !outcome.checks.is_empty() {
             self.notify_staff(
                 server,
@@ -1165,7 +1594,11 @@ impl AnticheatService {
         observation: &CombatObservation,
         now_ms: u64,
     ) -> Result<ViolationOutcome, AnticheatError> {
-        let outcome = self.observe_combat(player, name, observation, now_ms)?;
+        let mut effective = observation.clone();
+        if player_is_exempt(server, player) {
+            effective.exempt = true;
+        }
+        let outcome = self.observe_combat(player, name, &effective, now_ms)?;
         if !outcome.checks.is_empty() {
             self.notify_staff(
                 server,
@@ -1201,18 +1634,59 @@ impl AnticheatService {
         to: &Location,
         now_ms: u64,
     ) -> Result<Option<ViolationOutcome>, AnticheatError> {
-        let mut player_info: Option<(String, bool)> = None;
+        let mut player_info: Option<(String, bool, u32, bool)> = None;
         let _ = server.with_player(player, &mut |p| {
             let exempt = matches!(p.game_mode(), GameMode::Creative | GameMode::Spectator)
-                || p.allow_flight();
-            player_info = Some((p.name().to_owned(), exempt));
+                || p.allow_flight()
+                || p.has_permission(EXEMPT_PERMISSION);
+            let flying = p.is_flying();
+            player_info = Some((p.name().to_owned(), exempt, p.ping_ms(), flying));
         });
-        let Some((name, exempt)) = player_info else {
+        let Some((name, exempt, ping_ms, flying)) = player_info else {
             return Ok(None);
         };
         let dx = to.x - from.x;
         let dz = to.z - from.z;
         let horizontal_distance = (dx * dx + dz * dz).sqrt();
+        let (on_water_surface, phase_distance) = {
+            let mut flag = (false, 0.0f64);
+            let to_pos = to.block_pos();
+            let from_pos = from.block_pos();
+            let world_id = to.world.clone();
+            let _ = server.with_world(&world_id, &mut |level| {
+                let below = level.get_block(BlockPos::new(
+                    to_pos.x,
+                    to_pos.y.saturating_sub(1),
+                    to_pos.z,
+                ));
+                let feet = level.get_block(to_pos);
+                let head = level.get_block(BlockPos::new(
+                    to_pos.x,
+                    to_pos.y.saturating_add(1),
+                    to_pos.z,
+                ));
+                let from_feet = level.get_block(from_pos);
+                let feet_material = feet.material.to_string();
+                let head_material = head.material.to_string();
+                let below_material = below.material.to_string();
+                let from_material = from_feet.material.to_string();
+                let on_water = !flying
+                    && is_water_material(&below_material)
+                    && !is_water_material(&feet_material);
+                let clipped = (is_solid_material(&feet_material)
+                    && !is_solid_material(&from_material))
+                    || (is_solid_material(&head_material) && !is_solid_material(&from_material));
+                let phase = if clipped {
+                    horizontal_distance.max(1.0)
+                } else if is_solid_material(&feet_material) && is_solid_material(&from_material) {
+                    horizontal_distance
+                } else {
+                    0.0
+                };
+                flag = (on_water, phase);
+            });
+            flag
+        };
         let (delta_ms, packets) = {
             let mut state = self.lock();
             let entry = state.activity.entry(player).or_default();
@@ -1234,12 +1708,16 @@ impl AnticheatService {
             delta_ms,
             airborne_ticks: 0,
             fall_distance: 0.0,
-            client_on_ground: true,
+            client_on_ground: !flying,
             packets,
             window_ms: 1_000,
             timer_packets: packets,
             timer_window_ms: 1_000,
             exempt,
+            tps: self.server_tps(),
+            ping_ms,
+            on_water_surface,
+            phase_distance,
         };
         self.observe_movement_enforced(server, player, &name, &observation, now_ms)
             .map(Some)
@@ -1252,12 +1730,13 @@ impl AnticheatService {
         target: BlockPos,
         now_ms: u64,
     ) -> Result<Option<ViolationOutcome>, AnticheatError> {
-        let mut info: Option<(String, Location, bool)> = None;
+        let mut info: Option<(String, Location, bool, u32)> = None;
         let _ = server.with_player(player, &mut |p| {
-            let exempt = matches!(p.game_mode(), GameMode::Creative | GameMode::Spectator);
-            info = Some((p.name().to_owned(), p.location(), exempt));
+            let exempt = matches!(p.game_mode(), GameMode::Creative | GameMode::Spectator)
+                || p.has_permission(EXEMPT_PERMISSION);
+            info = Some((p.name().to_owned(), p.location(), exempt, p.ping_ms()));
         });
-        let Some((name, location, exempt)) = info else {
+        let Some((name, location, exempt, ping_ms)) = info else {
             return Ok(None);
         };
         let clicks = {
@@ -1293,6 +1772,7 @@ impl AnticheatService {
             clicks,
             window_ms: 1_000,
             exempt,
+            ping_ms,
         };
         self.observe_combat_enforced(server, player, &name, &observation, now_ms)
             .map(Some)
@@ -1308,12 +1788,13 @@ impl AnticheatService {
         player: PlayerId,
         now_ms: u64,
     ) -> Result<Option<ViolationOutcome>, AnticheatError> {
-        let mut info: Option<(String, bool)> = None;
+        let mut info: Option<(String, bool, u32)> = None;
         let _ = server.with_player(player, &mut |p| {
-            let exempt = matches!(p.game_mode(), GameMode::Creative | GameMode::Spectator);
-            info = Some((p.name().to_owned(), exempt));
+            let exempt = matches!(p.game_mode(), GameMode::Creative | GameMode::Spectator)
+                || p.has_permission(EXEMPT_PERMISSION);
+            info = Some((p.name().to_owned(), exempt, p.ping_ms()));
         });
-        let Some((name, exempt)) = info else {
+        let Some((name, exempt, ping_ms)) = info else {
             return Ok(None);
         };
         let packets = {
@@ -1338,6 +1819,10 @@ impl AnticheatService {
             timer_packets: 0,
             timer_window_ms: 0,
             exempt,
+            tps: self.server_tps(),
+            ping_ms,
+            on_water_surface: false,
+            phase_distance: 0.0,
         };
         self.observe_movement_enforced(server, player, &name, &observation, now_ms)
             .map(Some)
@@ -1416,6 +1901,8 @@ impl AnticheatService {
             alerts_enabled: state.alerts_enabled,
             pending_alerts: state.pending_alerts.len(),
             audit_entries: state.audit_log.len(),
+            replay_entries: state.replay_log.len(),
+            server_tps: state.server_tps,
             revision: state.revision,
         }
     }
@@ -1434,11 +1921,12 @@ impl AnticheatService {
                 snapshot.total_violations, snapshot.movement_violations, snapshot.combat_violations
             ),
             format!(
-                "actions: warn={} kick={} ban={} decay={}",
+                "actions: warn={} kick={} ban={} decay={} replay={}",
                 snapshot.warnings_issued,
                 snapshot.kicks_issued,
                 snapshot.bans_issued,
-                snapshot.total_decays
+                snapshot.total_decays,
+                snapshot.replay_entries
             ),
         ];
         PanelDescriptor::new(PLUGIN_NAME, Component::text("Sunrise AntiCheat"))
@@ -1530,14 +2018,14 @@ fn handle_ac_command(
 ) -> CommandResult {
     let Some(sub) = ctx.args.first().map(String::as_str) else {
         let usage = format!(
-            "{AC_PREFIX} Usage: /ac <status|vl|reset|alerts|alerts-list|takealerts|warn|kick|ban|audit|reload|export>"
+            "{AC_PREFIX} Usage: /ac <status|vl|profile|reset|alerts|alerts-list|takealerts|warn|kick|ban|audit|reload|export>"
         );
         sink.send_message(&usage);
         return CommandResult::Usage(usage);
     };
     let staff_only = matches!(
         sub,
-        "status" | "vl" | "alerts-list" | "alertslist" | "audit"
+        "status" | "vl" | "profile" | "alerts-list" | "alertslist" | "audit"
     );
     let required = if staff_only {
         STAFF_PERMISSION
@@ -1589,6 +2077,48 @@ fn handle_ac_command(
             sink.send_message(&message);
             CommandResult::Ok(Some(message))
         }
+        "profile" => {
+            let Some(raw) = ctx.args.get(1) else {
+                let usage = format!("{AC_PREFIX} Usage: /ac profile <player>");
+                sink.send_message(&usage);
+                return CommandResult::Usage(usage);
+            };
+            let Some(target) = resolve_player(server, raw) else {
+                let message = format!("{AC_PREFIX} Player '{raw}' was not found.");
+                sink.send_message(&message);
+                return CommandResult::Error(message);
+            };
+            let message = match service.player_profile(target) {
+                Some(profile) => {
+                    let checks: Vec<String> = profile
+                        .check_counts
+                        .iter()
+                        .filter(|entry| entry.count > 0)
+                        .map(|entry| format!("{}={}", entry.check.as_str(), entry.count))
+                        .collect();
+                    format!(
+                        "{AC_PREFIX} Profile {}: VL={} events={} highest={} last_violation={} decay={} checks=[{}] replay={}",
+                        profile.name,
+                        profile.vl,
+                        profile.total_events,
+                        profile
+                            .highest_action
+                            .map_or("none", ProgressiveAction::as_str),
+                        profile.last_violation_ms,
+                        profile.last_decay_ms,
+                        if checks.is_empty() {
+                            "none".to_owned()
+                        } else {
+                            checks.join(",")
+                        },
+                        profile.recent_replay.len()
+                    )
+                }
+                None => format!("{AC_PREFIX} {} has no recorded violations.", target.0),
+            };
+            sink.send_message(&message);
+            CommandResult::Ok(Some(message))
+        }
         "reset" => {
             let Some(raw) = ctx.args.get(1) else {
                 let usage = format!("{AC_PREFIX} Usage: /ac reset <player>");
@@ -1609,20 +2139,60 @@ fn handle_ac_command(
             sink.send_message(&message);
             CommandResult::Ok(Some(message))
         }
-        "alerts" => match parse_toggle(ctx.args.get(1), service.alerts_enabled()) {
-            Ok(enabled) => {
-                let enabled = service.set_alerts(enabled);
-                let message = format!(
-                    "{AC_PREFIX} Staff alerts are now {}.",
-                    if enabled { "enabled" } else { "disabled" }
-                );
+        "alerts" => match ctx
+            .args
+            .get(1)
+            .map(|value| value.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("list" | "show") => {
+                let alerts = service.pending_alerts();
+                let message = if alerts.is_empty() {
+                    format!("{AC_PREFIX} No pending staff alerts.")
+                } else {
+                    let lines: Vec<String> = alerts
+                        .iter()
+                        .map(|alert| {
+                            let checks: Vec<&str> =
+                                alert.checks.iter().map(|check| check.as_str()).collect();
+                            format!(
+                                "{} VL={} checks={} action={}",
+                                alert.name,
+                                alert.vl,
+                                checks.join("+"),
+                                alert.action.map_or("none", ProgressiveAction::as_str)
+                            )
+                        })
+                        .collect();
+                    format!("{AC_PREFIX} Pending alerts: {}", lines.join(" | "))
+                };
                 sink.send_message(&message);
                 CommandResult::Ok(Some(message))
             }
-            Err(err) => {
-                let message = format!("{AC_PREFIX} {err}");
+            Some("clear" | "take") => {
+                let alerts = service.take_alerts();
+                let message = format!("{AC_PREFIX} Cleared {} alert(s).", alerts.len());
                 sink.send_message(&message);
-                CommandResult::Error(message)
+                CommandResult::Ok(Some(message))
+            }
+            arg => {
+                let toggle = arg.map(str::to_owned);
+                match parse_toggle(toggle.as_ref(), service.alerts_enabled()) {
+                    Ok(enabled) => {
+                        let enabled = service.set_alerts(enabled);
+                        let message = format!(
+                            "{AC_PREFIX} Staff alerts are now {}.",
+                            if enabled { "enabled" } else { "disabled" }
+                        );
+                        sink.send_message(&message);
+                        CommandResult::Ok(Some(message))
+                    }
+                    Err(err) => {
+                        let message = format!("{AC_PREFIX} {err}");
+                        sink.send_message(&message);
+                        CommandResult::Error(message)
+                    }
+                }
             }
         },
         "alerts-list" | "alertslist" => {
@@ -1753,11 +2323,18 @@ fn handle_ac_command(
             }
         }
         "export" => {
-            let json = service.panel_snapshot_json();
-            let message = format!(
-                "{AC_PREFIX} Exported {} bytes of snapshot data.",
-                json.len()
-            );
+            let json = match ctx
+                .args
+                .get(1)
+                .map(|value| value.trim().to_ascii_lowercase())
+                .as_deref()
+            {
+                Some("replay") => service.export_replay_json(),
+                Some("alerts") => service.export_alerts_json(),
+                Some("log") => service.export_log_json(),
+                _ => service.panel_snapshot_json(),
+            };
+            let message = format!("{AC_PREFIX} Exported {} bytes of data.", json.len());
             sink.send_message(&message);
             CommandResult::Ok(Some(json))
         }
@@ -1846,9 +2423,10 @@ impl Plugin for SunriseAnticheatPlugin {
             CommandSpec::new("ac")
                 .alias("anticheat")
                 .description("Inspect and manage anticheat violations")
-                .usage("/ac <status|vl|reset|alerts|alerts-list|takealerts|warn|kick|ban|audit|reload|export>")
+                .usage("/ac <status|vl|profile|reset|alerts|alerts-list|takealerts|warn|kick|ban|audit|reload|export>")
                 .subcommand(CommandSpec::new("status").permission(STAFF_PERMISSION))
                 .subcommand(CommandSpec::new("vl").permission(STAFF_PERMISSION).arg(ArgSpec::required("player")))
+                .subcommand(CommandSpec::new("profile").permission(STAFF_PERMISSION).arg(ArgSpec::required("player")))
                 .subcommand(CommandSpec::new("reset").permission(ADMIN_PERMISSION).arg(ArgSpec::required("player")))
                 .subcommand(CommandSpec::new("alerts").permission(ADMIN_PERMISSION).arg(ArgSpec::optional("toggle")))
                 .subcommand(CommandSpec::new("alerts-list").permission(STAFF_PERMISSION))
@@ -1870,7 +2448,7 @@ impl Plugin for SunriseAnticheatPlugin {
                 )
                 .subcommand(CommandSpec::new("audit").permission(STAFF_PERMISSION).arg(ArgSpec::optional("limit")))
                 .subcommand(CommandSpec::new("reload").permission(ADMIN_PERMISSION))
-                .subcommand(CommandSpec::new("export").permission(ADMIN_PERMISSION)),
+                .subcommand(CommandSpec::new("export").permission(ADMIN_PERMISSION).arg(ArgSpec::optional("kind"))),
             Box::new(move |command_ctx, server, sink| {
                 handle_ac_command(&service, command_ctx, server, sink)
             }),
@@ -1931,6 +2509,10 @@ mod tests {
             timer_packets: 20,
             timer_window_ms: 1000,
             exempt: false,
+            tps: 20.0,
+            ping_ms: 0,
+            on_water_surface: false,
+            phase_distance: 0.0,
         }
     }
 
@@ -1941,6 +2523,7 @@ mod tests {
             clicks: 5,
             window_ms: 1000,
             exempt: false,
+            ping_ms: 0,
         }
     }
 
@@ -2286,6 +2869,10 @@ mod tests {
             timer_packets: 0,
             timer_window_ms: 0,
             exempt: false,
+            tps: 20.0,
+            ping_ms: 0,
+            on_water_surface: false,
+            phase_distance: 0.0,
         };
         let outcome =
             ok(service.observe_movement_enforced(&mut host, steve, "Steve", &observation, 1_000));
@@ -2379,6 +2966,154 @@ mod tests {
         assert!(manager.enable_plugin(PLUGIN_NAME, &mut host).is_ok());
         assert_eq!(manager.state(PLUGIN_NAME), Some(&PluginState::Enabled));
         assert!(manager.disable_plugin(PLUGIN_NAME, &mut host).is_ok());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn jesus_phase_and_lag_compensation_boundaries() {
+        let service = AnticheatService::new();
+        let mut jesus = movement();
+        jesus.on_water_surface = true;
+        assert_eq!(
+            ok(service.evaluate_movement(&jesus)),
+            vec![CheckKind::Jesus]
+        );
+
+        let mut phase = movement();
+        phase.phase_distance = DEFAULT_MAX_PHASE_DISTANCE + 0.1;
+        assert_eq!(
+            ok(service.evaluate_movement(&phase)),
+            vec![CheckKind::Phase]
+        );
+
+        let mut speed = movement();
+        speed.horizontal_distance = 0.5;
+        speed.delta_ms = 50;
+        assert_eq!(
+            ok(service.evaluate_movement(&speed)),
+            vec![CheckKind::Speed]
+        );
+        speed.ping_ms = 150;
+        assert!(ok(service.evaluate_movement(&speed)).is_empty());
+        speed.ping_ms = 0;
+        speed.tps = 10.0;
+        speed.timer_window_ms = 0;
+        assert!(ok(service.evaluate_movement(&speed)).is_empty());
+        assert_eq!(ok(service.evaluate_movement(&movement())).len(), 0);
+        assert_eq!(service.compensation_multiplier(20.0, 0), 1.0);
+        assert!((service.compensation_multiplier(10.0, 0) - 1.5).abs() < 0.001);
+        assert!((service.compensation_multiplier(20.0, 150) - 1.5).abs() < 0.001);
+
+        let mut invalid = movement();
+        invalid.tps = -1.0;
+        assert_eq!(
+            service.evaluate_movement(&invalid),
+            Err(AnticheatError::InvalidObservation)
+        );
+        assert!(service.set_server_tps(19.5).is_ok());
+        assert_eq!(service.server_tps(), 19.5);
+        assert_eq!(
+            service.set_server_tps(0.0),
+            Err(AnticheatError::InvalidObservation)
+        );
+        assert_eq!(CheckKind::from_name("clip"), Some(CheckKind::Phase));
+    }
+
+    #[test]
+    fn combat_cps_angle_combination_and_ping_compensation() {
+        let service = AnticheatService::new();
+        let mut reach = combat();
+        reach.distance = DEFAULT_MAX_REACH + 0.1;
+        assert_eq!(ok(service.evaluate_combat(&reach)), vec![CheckKind::Reach]);
+        reach.ping_ms = 150;
+        assert!(ok(service.evaluate_combat(&reach)).is_empty());
+
+        let mut combined = combat();
+        combined.angle_deg = DEFAULT_MAX_KILLAURA_ANGLE_DEG * 0.85;
+        combined.clicks = 11;
+        assert_eq!(
+            ok(service.evaluate_combat(&combined)),
+            vec![CheckKind::Killaura]
+        );
+        assert_eq!(combat().ping_ms, 0);
+    }
+
+    #[test]
+    fn exempt_permission_bypasses_hooks_and_profile_exports_replay() {
+        use sunrise_plugin_sdk::player::MockPlayer;
+        use sunrise_plugin_sdk::spatial::Location;
+
+        let mut host = LiveServerHost::new();
+        let world = ok(WorldId::new("overworld"));
+        let exempt_player = player(7);
+        let normal_player = player(8);
+        let mut exempt_mock = MockPlayer::new(
+            exempt_player,
+            "Exempt",
+            Location::at(world.clone(), 0.0, 64.0, 0.0),
+        );
+        exempt_mock.set_permission(EXEMPT_PERMISSION, true);
+        host.server_mut().add_player(exempt_mock);
+        host.server_mut().add_player(MockPlayer::new(
+            normal_player,
+            "Normal",
+            Location::at(world.clone(), 0.0, 64.0, 0.0),
+        ));
+        let service = AnticheatService::new();
+        let from = Location::at(world.clone(), 0.0, 64.0, 0.0);
+        let to = Location::at(world.clone(), 20.0, 64.0, 0.0);
+        let _ = ok(service.hook_player_move_at(&mut host, exempt_player, &from, &to, 1_000));
+        let exempt_out =
+            ok(service.hook_player_move_at(&mut host, exempt_player, &from, &to, 1_050))
+                .expect("exempt move");
+        assert!(exempt_out.checks.is_empty());
+        let _ = ok(service.hook_player_move_at(&mut host, normal_player, &from, &to, 1_000));
+        let normal_out =
+            ok(service.hook_player_move_at(&mut host, normal_player, &from, &to, 1_050))
+                .expect("normal move");
+        assert!(normal_out.checks.contains(&CheckKind::Speed));
+
+        let profile = ok(service.player_profile(normal_player).ok_or("profile"));
+        assert_eq!(profile.vl, 1);
+        assert!(
+            profile
+                .check_counts
+                .iter()
+                .any(|entry| entry.check == CheckKind::Speed && entry.count == 1)
+        );
+        assert!(!profile.recent_replay.is_empty());
+        let replay_json = service.export_replay_json();
+        assert!(replay_json.contains("speed"));
+        let alerts_json = service.export_alerts_json();
+        assert!(alerts_json.contains("Normal"));
+        let log_json = service.export_log_json();
+        assert!(log_json.contains("replay"));
+    }
+
+    #[test]
+    fn replay_alerts_and_profile_counts_survive_restart() {
+        let dir = temp_dir("replay-restart");
+        let service = AnticheatService::new();
+        service.set_data_dir(dir.clone());
+        ok(service.record_violations(player(1), "Steve", &[CheckKind::Jesus], 10));
+        ok(service.record_violations(player(1), "Steve", &[CheckKind::Phase], 20));
+        service.persist_state().expect("persist");
+
+        let restarted = AnticheatService::new();
+        restarted.set_data_dir(dir.clone());
+        assert!(ok(restarted.load_state()));
+        assert_eq!(restarted.replay_log().len(), 2);
+        assert_eq!(restarted.pending_alerts().len(), 2);
+        let profile = ok(restarted.player_profile(player(1)).ok_or("profile"));
+        assert_eq!(profile.vl, 4);
+        assert!(
+            profile
+                .check_counts
+                .iter()
+                .any(|entry| entry.check == CheckKind::Jesus && entry.count == 1)
+        );
+        assert_eq!(restarted.panel_snapshot().replay_entries, 2);
+        assert_eq!(CheckKind::COUNT, 10);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

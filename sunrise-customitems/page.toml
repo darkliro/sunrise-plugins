@@ -1,16 +1,18 @@
 name = "Sunrise CustomItems"
 summary = "Namespaced custom item and block registry with CustomModelData, recipes, deterministic pack manifest and /citem."
 description = """
-Namespaced custom item and block registry with CustomModelData, recipes, deterministic pack manifest and /citem.
+Namespaced custom item and block registry with CustomModelData, recipes, durability, abilities, loot tables, resource-pack manifest and /citem.
 
 ## Features
 
-- Namespaced custom item and block registry with validation and limits\n
-- CustomModelData, display name, lore, enchantments, attributes and durability\n
-- Shaped and shapeless crafting recipe definitions validated against patterns\n
-- Deterministic resource-pack manifest with SHA-256 digest over sorted files\n
-- /citem give, list and reload commands backed by server config reload\n
-- sunrise-panel snapshot JSON export with aggregate metrics and zero secrets\n
+- Namespaced custom item and block registry with validation and limits
+- CustomModelData, display name, lore, enchantments, attributes and durability
+- Shaped, shapeless, furnace and anvil recipes with pack generation and resolution
+- Custom durability damage, material repair and combine repair
+- Right-click, hit and block-break abilities with cooldowns, commands and messages
+- Deterministic custom mob/block loot tables with weighted rolls
+- Deterministic resource-pack manifest with CustomModelData item definitions and confined off-tick export
+- /citem give, giveblock, list, recipes, loot, pack, reload and panel snapshot JSON
 ## Requirements
 
 - Sunrise server with Plugin SDK 8.2 (API 0.2)

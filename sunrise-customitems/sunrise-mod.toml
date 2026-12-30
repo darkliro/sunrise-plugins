@@ -1,7 +1,7 @@
 id = "sunrise_customitems"
 name = "Sunrise CustomItems"
 version = "0.1.0"
-description = "Namespaced custom item and block registry with recipes, deterministic pack manifest SHA-256 and /citem"
+description = "Custom item/block registry with recipes, durability, abilities, loot tables, pack manifest and /citem"
 license = "PolyForm-Shield-1.0.0"
 api = "0.2"
 side = "server"

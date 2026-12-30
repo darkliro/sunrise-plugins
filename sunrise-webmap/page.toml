@@ -1,16 +1,18 @@
 name = "Sunrise Webmap"
 summary = "Per-world tile index with dirty queue, named markers, vanish-aware player pins and /webmap."
 description = """
-Per-world tile index with dirty queue, named markers, vanish-aware player pins and /webmap.
+Per-world tile index with dirty journal, zoom pyramid, live markers, vanish-aware player pins, bounded HTTP JSON API and /webmap.
 
 ## Features
 
-- Per-world tile metadata with 2D and isometric projections and floor-correct region math\n
-- Dirty tile queue with dedupe and flush, plus world registration and tile limits\n
-- Named spawn, warp, claim and custom markers with validation and CRUD\n
-- Online player pins that respect vanish and hidden flags\n
-- /webmap status, markers, addmarker, delmarker, players, dirty, flush and export\n
-- sunrise-panel snapshot JSON export with aggregate metrics and zero secrets\n
+- Per-world tile metadata with top-down and isometric palettes and floor-correct region math
+- Incremental off-tick dirty-chunk JSONL journal with crash replay, dedupe and flush
+- Zoom pyramid z0-z4 with dirty propagation and per-level tile views
+- Named spawn, warp, claim and custom markers plus live WorldGuard/Claims/Homes/Warps/Players markers
+- Online player pins that respect vanish and hidden flags
+- Bounded read-only HTTP/JSON endpoint with CORS, token auth, rate limiting and path confinement
+- /webmap status, markers, addmarker, delmarker, players, live, zoom, dirty, flush, export, exporttile and reload
+- sunrise-panel snapshot JSON export with aggregate metrics and zero secrets
 ## Requirements
 
 - Sunrise server with Plugin SDK 8.2 (API 0.2)

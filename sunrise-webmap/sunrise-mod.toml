@@ -1,7 +1,7 @@
 id = "sunrise_webmap"
 name = "Sunrise Webmap"
 version = "0.1.0"
-description = "Per-world tile index, named markers, vanish-aware player pins and /webmap with panel export"
+description = "Per-world tile index, zoom pyramid, live markers, bounded HTTP JSON API and /webmap"
 license = "PolyForm-Shield-1.0.0"
 api = "0.2"
 side = "server"

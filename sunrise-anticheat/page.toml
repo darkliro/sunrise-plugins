@@ -1,16 +1,17 @@
 name = "Sunrise AntiCheat"
 summary = "Deterministic movement and combat checks with violation levels, decay, alerts, progressive actions and /ac."
 description = """
-Deterministic movement and combat checks with violation levels, decay, alerts, progressive actions and /ac.
+Deterministic movement and combat checks with lag compensation, violation levels, decay, alerts, progressive actions and /ac.
 
 ## Features
 
-- Deterministic movement checks: speed, fly, no-fall, timer and packet-flood\n
-- Deterministic combat checks: reach, killaura angle and autoclicker CPS\n
-- Per-player violation levels with deterministic interval decay\n
-- Progressive warn, kick and ban thresholds issued once per tier\n
-- Staff alert toggle, pending alert queue and /ac status, vl, reset, alerts, takealerts and export\n
-- sunrise-panel snapshot JSON export with aggregate metrics and zero secrets\n
+- Movement checks: speed, fly, Jesus, no-fall, phase, timer and packet-flood
+- Lag, TPS and ping compensation with bounded multipliers
+- Combat checks: reach, killaura angle/CPS combination and autoclicker CPS
+- Per-player violation levels with deterministic interval decay and configurable sanction thresholds
+- Exempt permission, /ac alerts, /ac profile and audited warn/kick/ban actions
+- Replay log and JSON exports for replay, alerts and combined log
+- sunrise-panel snapshot JSON export with aggregate metrics and zero secrets
 ## Requirements
 
 - Sunrise server with Plugin SDK 8.2 (API 0.2)

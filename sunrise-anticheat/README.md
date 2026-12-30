@@ -10,15 +10,16 @@ the Sunrise SDK.
 
 ## Overview
 
-Deterministic movement and combat checks with violation levels, decay, staff alerts, progressive actions and `/ac`.
+Deterministic movement and combat checks with lag compensation, violation levels, decay, alerts, progressive actions and `/ac`.
 
 ## Features
 
-- Deterministic movement checks: speed, fly, no-fall, timer and packet-flood
-- Deterministic combat checks: reach, killaura angle and autoclicker CPS
-- Per-player violation levels with deterministic interval decay
-- Progressive warn, kick and ban thresholds issued once per tier
-- Staff alert toggle, pending alert queue and /ac status, vl, reset, alerts, takealerts and export
+- Movement checks: speed, fly, Jesus, no-fall, phase, timer and packet-flood
+- Lag, TPS and ping compensation with bounded multipliers for movement and combat thresholds
+- Combat checks: reach, killaura angle/CPS combination and autoclicker CPS
+- Per-player violation levels with deterministic interval decay and configurable sanction thresholds
+- Exempt permission, /ac alerts list/clear, /ac profile and audited manual warn/kick/ban actions
+- Replay log and JSON exports for replay, alerts and combined audit logs
 - sunrise-panel snapshot JSON export with aggregate metrics and zero secrets
 
 ## Security

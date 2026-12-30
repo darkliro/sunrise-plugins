@@ -10,16 +10,18 @@ the Sunrise SDK.
 
 ## Overview
 
-Namespaced custom item and block registry with recipes, deterministic pack manifest and `/citem`.
+Namespaced custom item and block registry with recipes, durability, abilities, loot tables, deterministic resource-pack manifest and `/citem`.
 
 ## Features
 
-- Namespaced custom item and block registry with validation and limits
+- Namespaced custom item and block registry with validation, limits and bounded atomic persistence
 - CustomModelData, display name, lore, enchantments, attributes and durability
-- Shaped and shapeless crafting recipe definitions validated against patterns
-- Deterministic resource-pack manifest with SHA-256 digest over sorted files
-- /citem give, list and reload commands backed by server config reload
-- sunrise-panel snapshot JSON export with aggregate metrics and zero secrets
+- Shaped, shapeless, furnace and anvil recipes with pack JSON generation and resolution helpers
+- Custom durability damage, material repair and anvil-style combine repair
+- Right-click, hit and block-break abilities with cooldowns, commands and messages
+- Deterministic custom mob/block loot tables with weighted rolls and death/break drops
+- Deterministic resource-pack manifest with SHA-256 digest, CustomModelData item definitions and confined off-tick export
+- /citem give, giveblock, list, recipes, loot, pack, reload and panel snapshot JSON
 
 ## Security
 

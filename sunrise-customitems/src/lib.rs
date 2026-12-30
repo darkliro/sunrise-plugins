@@ -5,6 +5,8 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread::JoinHandle;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use sunrise_plugin_sdk::admin_panel::{PanelDescriptor, PanelWidget};
@@ -18,7 +20,12 @@ use sunrise_plugin_sdk::entity::{EquipmentSlot, EquipmentSlotGroup};
 use sunrise_plugin_sdk::error::{SdkError, SdkResult};
 use sunrise_plugin_sdk::event::EventPriority;
 use sunrise_plugin_sdk::events::block::{BlockBreakEvent, BlockPlaceEvent};
-use sunrise_plugin_sdk::events::player::PlayerDropItemEvent;
+use sunrise_plugin_sdk::events::entity::{EntityDamageByEntityEvent, EntityDeathEvent};
+use sunrise_plugin_sdk::events::inventory::FurnaceSmeltEvent;
+use sunrise_plugin_sdk::events::player::{
+    EventResult, InteractAction, PlayerDropItemEvent, PlayerInteractEntityEvent,
+    PlayerInteractEvent,
+};
 use sunrise_plugin_sdk::identity::PlayerId;
 use sunrise_plugin_sdk::item::{ItemStack, MaterialId};
 use sunrise_plugin_sdk::pdc::{NamespacedKey, PdcValue};
@@ -50,6 +57,37 @@ pub const MAX_LORE_LINE: usize = 128;
 pub const MAX_ENCHANTMENTS: usize = 16;
 pub const MAX_ATTRIBUTES: usize = 16;
 pub const MAX_RECIPE_INGREDIENTS: usize = 9;
+pub const MAX_ABILITIES_PER_ITEM: usize = 8;
+pub const MAX_ABILITY_ID: usize = 32;
+pub const MAX_ABILITY_COMMAND: usize = 256;
+pub const MAX_ABILITY_MESSAGE: usize = 128;
+pub const MAX_ABILITIES_COOLDOWNS: usize = 16_384;
+pub const MAX_LOOT_TABLES: usize = 1_024;
+pub const MAX_LOOT_ENTRIES: usize = 32;
+pub const MAX_LOOT_ROLLS: u32 = 16;
+pub const MAX_LOOT_TARGET: usize = 128;
+pub const MAX_DURABILITY_DAMAGE: u32 = 1_000_000;
+
+fn current_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn location_seed(world: &str, pos: (i32, i32, i32)) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in world
+        .bytes()
+        .chain(pos.0.to_le_bytes())
+        .chain(pos.1.to_le_bytes())
+        .chain(pos.2.to_le_bytes())
+    {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -103,13 +141,18 @@ pub enum CustomItemError {
     InvalidEnchantment,
     InvalidAttribute,
     InvalidDurability,
+    InvalidRepair,
     InvalidRecipe,
     InvalidHardness,
     InvalidReference,
+    InvalidAbility,
+    InvalidLootTable,
     DuplicateItem,
     DuplicateBlock,
+    DuplicateLootTable,
     TooManyItems,
     TooManyBlocks,
+    TooManyLootTables,
     InvalidDocument,
     DocumentTooLarge,
 }
@@ -135,15 +178,22 @@ impl fmt::Display for CustomItemError {
                 f.write_str("attributes must have finite values and valid keys")
             }
             Self::InvalidDurability => f.write_str("durability must be a positive integer"),
+            Self::InvalidRepair => f.write_str(
+                "repair requires a durable item, a valid material and a positive amount",
+            ),
             Self::InvalidRecipe => f.write_str("recipe definition is invalid"),
             Self::InvalidHardness => {
                 f.write_str("block hardness must be finite and between 0 and 100")
             }
-            Self::InvalidReference => f.write_str("custom block drop references an unknown item"),
+            Self::InvalidReference => f.write_str("custom reference points to an unknown item"),
+            Self::InvalidAbility => f.write_str("ability definition is invalid"),
+            Self::InvalidLootTable => f.write_str("loot table definition is invalid"),
             Self::DuplicateItem => f.write_str("a custom item with that key already exists"),
             Self::DuplicateBlock => f.write_str("a custom block with that key already exists"),
+            Self::DuplicateLootTable => f.write_str("a loot table with that key already exists"),
             Self::TooManyItems => f.write_str("custom item limit reached"),
             Self::TooManyBlocks => f.write_str("custom block limit reached"),
+            Self::TooManyLootTables => f.write_str("loot table limit reached"),
             Self::InvalidDocument => f.write_str("registry document is invalid"),
             Self::DocumentTooLarge => f.write_str("registry document exceeds size limit"),
         }
@@ -272,9 +322,31 @@ pub enum RecipeSpec {
         ingredients: Vec<String>,
         result_amount: u8,
     },
+    Furnace {
+        ingredient: String,
+        cooking_time: u32,
+        experience: f32,
+        result_amount: u8,
+    },
+    Anvil {
+        base: String,
+        addition: String,
+        cost: u32,
+        result_amount: u8,
+    },
 }
 
 impl RecipeSpec {
+    #[must_use]
+    pub const fn kind_name(&self) -> &'static str {
+        match self {
+            Self::Shaped { .. } => "shaped",
+            Self::Shapeless { .. } => "shapeless",
+            Self::Furnace { .. } => "furnace",
+            Self::Anvil { .. } => "anvil",
+        }
+    }
+
     #[must_use]
     pub fn validate(&self) -> bool {
         match self {
@@ -330,8 +402,216 @@ impl RecipeSpec {
                         .iter()
                         .all(|ingredient| CustomKey::parse(ingredient).is_ok())
             }
+            Self::Furnace {
+                ingredient,
+                cooking_time,
+                experience,
+                result_amount,
+            } => {
+                *result_amount > 0
+                    && *result_amount <= 64
+                    && *cooking_time > 0
+                    && *cooking_time <= 72_000
+                    && experience.is_finite()
+                    && (0.0..=100.0).contains(experience)
+                    && CustomKey::parse(ingredient).is_ok()
+            }
+            Self::Anvil {
+                base,
+                addition,
+                cost,
+                result_amount,
+            } => {
+                *result_amount > 0
+                    && *result_amount <= 64
+                    && *cost <= 1_000
+                    && CustomKey::parse(base).is_ok()
+                    && CustomKey::parse(addition).is_ok()
+            }
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AbilityTrigger {
+    #[default]
+    RightClick,
+    Hit,
+    BlockBreak,
+}
+
+impl AbilityTrigger {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::RightClick => "right_click",
+            Self::Hit => "hit",
+            Self::BlockBreak => "block_break",
+        }
+    }
+
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "right_click" | "rightclick" | "use" | "interact" => Some(Self::RightClick),
+            "hit" | "attack" => Some(Self::Hit),
+            "block_break" | "break" | "mine" => Some(Self::BlockBreak),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AbilitySpec {
+    pub id: String,
+    pub trigger: AbilityTrigger,
+    #[serde(default)]
+    pub cooldown_ms: u64,
+    #[serde(default)]
+    pub command: Option<String>,
+    #[serde(default)]
+    pub message: Option<String>,
+}
+
+impl AbilitySpec {
+    pub fn validate(&self) -> Result<(), CustomItemError> {
+        if self.id.is_empty()
+            || self.id.len() > MAX_ABILITY_ID
+            || !valid_key_part(&self.id, false)
+            || self.cooldown_ms > 3_600_000
+        {
+            return Err(CustomItemError::InvalidAbility);
+        }
+        let command_ok = match &self.command {
+            None => true,
+            Some(command) => {
+                let trimmed = command.trim();
+                !trimmed.is_empty()
+                    && trimmed.chars().count() <= MAX_ABILITY_COMMAND
+                    && !trimmed.chars().any(char::is_control)
+            }
+        };
+        let message_ok = match &self.message {
+            None => true,
+            Some(message) => valid_text(message, MAX_ABILITY_MESSAGE),
+        };
+        if !command_ok || !message_ok {
+            return Err(CustomItemError::InvalidAbility);
+        }
+        if self.command.is_none() && self.message.is_none() {
+            return Err(CustomItemError::InvalidAbility);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct AbilityOutcome {
+    pub triggered: Vec<String>,
+    pub skipped_cooldown: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LootTargetKind {
+    #[default]
+    Mob,
+    Block,
+}
+
+impl LootTargetKind {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Mob => "mob",
+            Self::Block => "block",
+        }
+    }
+
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "mob" | "entity" => Some(Self::Mob),
+            "block" => Some(Self::Block),
+            _ => None,
+        }
+    }
+}
+
+const fn default_loot_amount() -> u8 {
+    1
+}
+
+const fn default_loot_chance() -> u8 {
+    100
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LootEntrySpec {
+    pub item: String,
+    pub weight: u32,
+    #[serde(default = "default_loot_amount")]
+    pub min_amount: u8,
+    #[serde(default = "default_loot_amount")]
+    pub max_amount: u8,
+    #[serde(default = "default_loot_chance")]
+    pub chance_percent: u8,
+}
+
+impl LootEntrySpec {
+    pub fn validate(&self) -> Result<(), CustomItemError> {
+        if self.weight == 0
+            || self.weight > 10_000
+            || !(1..=64).contains(&self.min_amount)
+            || !(1..=64).contains(&self.max_amount)
+            || self.min_amount > self.max_amount
+            || !(1..=100).contains(&self.chance_percent)
+            || CustomKey::parse(&self.item).is_err()
+        {
+            return Err(CustomItemError::InvalidLootTable);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CustomLootTableDefinition {
+    pub key: CustomKey,
+    pub target: String,
+    pub kind: LootTargetKind,
+    pub rolls: u32,
+    pub entries: Vec<LootEntrySpec>,
+}
+
+impl CustomLootTableDefinition {
+    pub fn validate(&self) -> Result<(), CustomItemError> {
+        CustomKey::parse(&self.key.as_string())?;
+        if !valid_text(&self.target, MAX_LOOT_TARGET)
+            || !(1..=MAX_LOOT_ROLLS).contains(&self.rolls)
+            || self.entries.is_empty()
+            || self.entries.len() > MAX_LOOT_ENTRIES
+        {
+            return Err(CustomItemError::InvalidLootTable);
+        }
+        for entry in &self.entries {
+            entry.validate()?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct LootDrop {
+    pub item: String,
+    pub amount: u8,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct DurabilityOutcome {
+    pub damage: u32,
+    pub max_damage: u32,
+    pub broken: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -345,6 +625,12 @@ pub struct CustomItemDefinition {
     pub attributes: Vec<AttributeSpec>,
     pub durability: Option<u32>,
     pub recipe: Option<RecipeSpec>,
+    #[serde(default)]
+    pub repair_material: Option<String>,
+    #[serde(default)]
+    pub repair_amount: u32,
+    #[serde(default)]
+    pub abilities: Vec<AbilitySpec>,
 }
 
 impl CustomItemDefinition {
@@ -391,10 +677,30 @@ impl CustomItemDefinition {
         {
             return Err(CustomItemError::InvalidDurability);
         }
+        if self.repair_amount > MAX_DURABILITY_DAMAGE
+            || (self.repair_material.is_some() && self.durability.is_none())
+            || (self.repair_amount > 0 && self.durability.is_none())
+            || self
+                .repair_material
+                .as_ref()
+                .is_some_and(|material| CustomKey::parse(material).is_err())
+        {
+            return Err(CustomItemError::InvalidRepair);
+        }
         if let Some(recipe) = &self.recipe
             && !recipe.validate()
         {
             return Err(CustomItemError::InvalidRecipe);
+        }
+        if self.abilities.len() > MAX_ABILITIES_PER_ITEM {
+            return Err(CustomItemError::InvalidAbility);
+        }
+        let mut ability_ids = std::collections::BTreeSet::new();
+        for ability in &self.abilities {
+            ability.validate()?;
+            if !ability_ids.insert(ability.id.as_str()) {
+                return Err(CustomItemError::InvalidAbility);
+            }
         }
         Ok(())
     }
@@ -431,6 +737,8 @@ impl CustomBlockDefinition {
 struct RegistryDocument {
     items: Vec<CustomItemDefinition>,
     blocks: Vec<CustomBlockDefinition>,
+    #[serde(default)]
+    loot_tables: Vec<CustomLootTableDefinition>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -438,6 +746,8 @@ pub struct RegistrySummary {
     pub items: usize,
     pub blocks: usize,
     pub recipes: usize,
+    pub loot_tables: usize,
+    pub abilities: usize,
     pub revision: u64,
 }
 
@@ -454,15 +764,41 @@ pub struct PackManifest {
     pub digest: String,
 }
 
+pub struct PackExportJob {
+    join: JoinHandle<Result<usize, String>>,
+    manifest: PackManifest,
+}
+
+impl PackExportJob {
+    #[must_use]
+    pub fn manifest(&self) -> &PackManifest {
+        &self.manifest
+    }
+
+    pub fn join(self) -> Result<usize, String> {
+        match self.join.join() {
+            Ok(result) => result,
+            Err(_) => Err("resource pack writer panicked".to_owned()),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct CustomItemsPanelSnapshot {
     pub plugin: String,
     pub items: usize,
     pub blocks: usize,
     pub recipes: usize,
+    pub loot_tables: usize,
+    pub abilities: usize,
     pub pack_files: usize,
     pub pack_digest: String,
     pub total_reloads: u64,
+    pub total_ability_triggers: u64,
+    pub ability_cooldown_hits: u64,
+    pub total_repairs: u64,
+    pub total_durability_damage: u64,
+    pub total_items_broken: u64,
     pub revision: u64,
 }
 
@@ -475,11 +811,23 @@ struct StoredState {
     #[serde(default)]
     blocks: Vec<CustomBlockDefinition>,
     #[serde(default)]
+    loot_tables: Vec<CustomLootTableDefinition>,
+    #[serde(default)]
     placed_blocks: BTreeMap<String, String>,
     #[serde(default)]
     custom_drops: u64,
     #[serde(default)]
     total_reloads: u64,
+    #[serde(default)]
+    total_ability_triggers: u64,
+    #[serde(default)]
+    ability_cooldown_hits: u64,
+    #[serde(default)]
+    total_repairs: u64,
+    #[serde(default)]
+    total_durability_damage: u64,
+    #[serde(default)]
+    total_items_broken: u64,
 }
 
 #[derive(Default)]
@@ -487,9 +835,16 @@ struct CustomItemsState {
     config: CustomItemsConfig,
     items: BTreeMap<String, CustomItemDefinition>,
     blocks: BTreeMap<String, CustomBlockDefinition>,
+    loot_tables: BTreeMap<String, CustomLootTableDefinition>,
     placed_blocks: BTreeMap<String, String>,
+    ability_cooldowns: BTreeMap<String, u64>,
     custom_drops: u64,
     total_reloads: u64,
+    total_ability_triggers: u64,
+    ability_cooldown_hits: u64,
+    total_repairs: u64,
+    total_durability_damage: u64,
+    total_items_broken: u64,
     revision: u64,
 }
 
@@ -676,11 +1031,7 @@ fn texture_ref(material: &str, kind: &str) -> String {
 fn item_model_json(item: &CustomItemDefinition) -> String {
     let model = serde_json::json!({
         "parent": "minecraft:item/generated",
-        "textures": { "layer0": texture_ref(&item.material, "item") },
-        "overrides": [{
-            "predicate": { "custom_model_data": item.custom_model_data },
-            "model": format!("{}:item/{}", item.key.namespace, item.key.path)
-        }]
+        "textures": { "layer0": texture_ref(&item.material, "item") }
     });
     serde_json::to_string(&model).unwrap_or_else(|_| "{}".to_owned())
 }
@@ -688,13 +1039,35 @@ fn item_model_json(item: &CustomItemDefinition) -> String {
 fn block_model_json(block: &CustomBlockDefinition) -> String {
     let model = serde_json::json!({
         "parent": "minecraft:block/cube_all",
-        "textures": { "all": texture_ref(&block.base_material, "block") },
-        "overrides": [{
-            "predicate": { "custom_model_data": block.custom_model_data },
-            "model": format!("{}:block/{}", block.key.namespace, block.key.path)
-        }]
+        "textures": { "all": texture_ref(&block.base_material, "block") }
     });
     serde_json::to_string(&model).unwrap_or_else(|_| "{}".to_owned())
+}
+
+fn item_definition_json(
+    namespace: &str,
+    path: &str,
+    material: &str,
+    custom_model_data: i32,
+    model_path: &str,
+) -> String {
+    let model_name = format!("{namespace}:{model_path}/{path}");
+    let fallback = match material.split_once(':') {
+        Some((mat_ns, mat_path)) => format!("{mat_ns}:item/{mat_path}"),
+        None => format!("minecraft:item/{material}"),
+    };
+    let definition = serde_json::json!({
+        "model": {
+            "type": "minecraft:range_dispatch",
+            "property": "custom_model_data",
+            "fallback": { "type": "minecraft:model", "model": fallback },
+            "entries": [{
+                "threshold": custom_model_data,
+                "model": { "type": "minecraft:model", "model": model_name }
+            }]
+        }
+    });
+    serde_json::to_string(&definition).unwrap_or_else(|_| "{}".to_owned())
 }
 
 fn recipe_json(item: &CustomItemDefinition, recipe: &RecipeSpec) -> String {
@@ -747,6 +1120,40 @@ fn recipe_json(item: &CustomItemDefinition, recipe: &RecipeSpec) -> String {
                 }
             })
         }
+        RecipeSpec::Furnace {
+            ingredient,
+            cooking_time,
+            experience,
+            result_amount,
+        } => {
+            serde_json::json!({
+                "type": "minecraft:smelting",
+                "ingredient": { "item": ingredient },
+                "cookingtime": cooking_time,
+                "experience": experience,
+                "result": {
+                    "id": item.key.as_string(),
+                    "count": result_amount
+                }
+            })
+        }
+        RecipeSpec::Anvil {
+            base,
+            addition,
+            cost,
+            result_amount,
+        } => {
+            serde_json::json!({
+                "type": "sunrise:anvil_recipe",
+                "base": { "item": base },
+                "addition": { "item": addition },
+                "cost": cost,
+                "result": {
+                    "id": item.key.as_string(),
+                    "count": result_amount
+                }
+            })
+        }
     };
     serde_json::to_string(&value).unwrap_or_else(|_| "{}".to_owned())
 }
@@ -774,6 +1181,10 @@ fn build_manifest(state: &CustomItemsState) -> PackManifest {
             format!("assets/{ns}/models/item/{path}.json"),
             item_model_json(item),
         );
+        files.insert(
+            format!("assets/{ns}/items/{path}.json"),
+            item_definition_json(ns, path, &item.material, item.custom_model_data, "item"),
+        );
         if let Some(recipe) = &item.recipe {
             files.insert(
                 format!("data/{ns}/recipe/{path}.json"),
@@ -791,6 +1202,24 @@ fn build_manifest(state: &CustomItemsState) -> PackManifest {
         files.insert(
             format!("assets/{ns}/models/block/{path}.json"),
             block_model_json(block),
+        );
+        files.insert(
+            format!("assets/{ns}/items/{path}.json"),
+            item_definition_json(
+                ns,
+                path,
+                &block.base_material,
+                block.custom_model_data,
+                "block",
+            ),
+        );
+    }
+    for table in state.loot_tables.values() {
+        let ns = &table.key.namespace;
+        let path = &table.key.path;
+        files.insert(
+            format!("data/{ns}/custom_loot/{path}.json"),
+            serde_json::to_string(table).unwrap_or_else(|_| "{}".to_owned()),
         );
     }
     let entries: Vec<PackFile> = files
@@ -810,6 +1239,58 @@ fn build_manifest(state: &CustomItemsState) -> PackManifest {
         files: entries,
         digest,
     }
+}
+
+fn splitmix64(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut value = *state;
+    value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    value ^ (value >> 31)
+}
+
+fn roll_table_drops(table: &CustomLootTableDefinition, seed: u64) -> Vec<LootDrop> {
+    let mut rng = seed ^ 0xa076_1d64_78bd_642f;
+    let total_weight: u64 = table
+        .entries
+        .iter()
+        .map(|entry| u64::from(entry.weight))
+        .sum();
+    if total_weight == 0 {
+        return Vec::new();
+    }
+    let mut drops = Vec::new();
+    for _ in 0..table.rolls {
+        for entry in &table.entries {
+            if splitmix64(&mut rng) % 100 >= u64::from(entry.chance_percent) {
+                continue;
+            }
+            let _ = splitmix64(&mut rng);
+            let pick = splitmix64(&mut rng) % total_weight;
+            let mut cursor = 0u64;
+            let mut chosen = &table.entries[0];
+            for candidate in &table.entries {
+                cursor = cursor.saturating_add(u64::from(candidate.weight));
+                if pick < cursor {
+                    chosen = candidate;
+                    break;
+                }
+            }
+            let span = u64::from(chosen.max_amount - chosen.min_amount) + 1;
+            let amount = chosen.min_amount + (splitmix64(&mut rng) % span) as u8;
+            drops.push(LootDrop {
+                item: chosen.item.clone(),
+                amount,
+            });
+        }
+    }
+    drops
+}
+
+fn canonical_material(raw: &str) -> String {
+    CustomKey::parse(raw)
+        .map(|key| key.as_string())
+        .unwrap_or_else(|_| raw.trim().to_ascii_lowercase())
 }
 
 impl CustomItemsService {
@@ -861,9 +1342,15 @@ impl CustomItemsService {
             version: STATE_VERSION,
             items: state.items.values().cloned().collect(),
             blocks: state.blocks.values().cloned().collect(),
+            loot_tables: state.loot_tables.values().cloned().collect(),
             placed_blocks: state.placed_blocks.clone(),
             custom_drops: state.custom_drops,
             total_reloads: state.total_reloads,
+            total_ability_triggers: state.total_ability_triggers,
+            ability_cooldown_hits: state.ability_cooldown_hits,
+            total_repairs: state.total_repairs,
+            total_durability_damage: state.total_durability_damage,
+            total_items_broken: state.total_items_broken,
         };
         Some((dir, state.revision, stored))
     }
@@ -913,7 +1400,19 @@ impl CustomItemsService {
             }
             blocks.insert(key, block);
         }
-        if items.len() > MAX_ITEMS || blocks.len() > MAX_BLOCKS {
+        let mut loot_tables = BTreeMap::new();
+        for table in stored.loot_tables {
+            table.validate().map_err(|err| err.to_string())?;
+            let key = table.key.as_string();
+            if loot_tables.contains_key(&key) {
+                return Err(CustomItemError::DuplicateLootTable.to_string());
+            }
+            loot_tables.insert(key, table);
+        }
+        if items.len() > MAX_ITEMS
+            || blocks.len() > MAX_BLOCKS
+            || loot_tables.len() > MAX_LOOT_TABLES
+        {
             return Err(CustomItemError::InvalidDocument.to_string());
         }
         for block in blocks.values() {
@@ -923,6 +1422,7 @@ impl CustomItemsService {
                 return Err(CustomItemError::InvalidReference.to_string());
             }
         }
+        Self::validate_loot_references(&items, &loot_tables).map_err(|err| err.to_string())?;
         for (placement, block_key) in &stored.placed_blocks {
             if !valid_placement_key(placement) || !blocks.contains_key(block_key) {
                 return Err("invalid persisted block placement".to_owned());
@@ -931,9 +1431,15 @@ impl CustomItemsService {
         let mut state = self.lock();
         state.items = items;
         state.blocks = blocks;
+        state.loot_tables = loot_tables;
         state.placed_blocks = stored.placed_blocks;
         state.custom_drops = stored.custom_drops;
         state.total_reloads = stored.total_reloads;
+        state.total_ability_triggers = stored.total_ability_triggers;
+        state.ability_cooldown_hits = stored.ability_cooldown_hits;
+        state.total_repairs = stored.total_repairs;
+        state.total_durability_damage = stored.total_durability_damage;
+        state.total_items_broken = stored.total_items_broken;
         state.revision = state.revision.saturating_add(1);
         Ok(true)
     }
@@ -1016,10 +1522,13 @@ impl CustomItemsService {
             .values()
             .filter(|item| item.recipe.is_some())
             .count();
+        let abilities = state.items.values().map(|item| item.abilities.len()).sum();
         RegistrySummary {
             items: state.items.len(),
             blocks: state.blocks.len(),
             recipes,
+            loot_tables: state.loot_tables.len(),
+            abilities,
             revision: state.revision,
         }
     }
@@ -1053,6 +1562,301 @@ impl CustomItemsService {
         state.revision = state.revision.saturating_add(1);
         drop(state);
         self.persist_state_async();
+    }
+
+    pub fn roll_loot_table(&self, key: &str, seed: u64) -> Result<Vec<LootDrop>, CustomItemError> {
+        let canonical = CustomKey::parse(key)
+            .map_err(|_| CustomItemError::InvalidLootTable)?
+            .as_string();
+        let table = self
+            .lock()
+            .loot_tables
+            .get(&canonical)
+            .cloned()
+            .ok_or(CustomItemError::InvalidLootTable)?;
+        Ok(roll_table_drops(&table, seed))
+    }
+
+    pub fn loot_stacks_for_seed(
+        &self,
+        key: &str,
+        seed: u64,
+    ) -> Result<Vec<ItemStack>, CustomItemError> {
+        let drops = self.roll_loot_table(key, seed)?;
+        self.build_loot_stacks(&drops)
+    }
+
+    fn build_loot_stacks(&self, drops: &[LootDrop]) -> Result<Vec<ItemStack>, CustomItemError> {
+        let mut stacks = Vec::new();
+        for drop in drops {
+            if let Some(item) = self.item(&drop.item) {
+                stacks.push(build_stack(&item, drop.amount)?);
+            } else {
+                let material =
+                    MaterialId::parse(&drop.item).map_err(|_| CustomItemError::InvalidMaterial)?;
+                let stack = ItemStack::new(material, drop.amount)
+                    .map_err(|_| CustomItemError::InvalidDocument)?;
+                stacks.push(stack);
+            }
+        }
+        Ok(stacks)
+    }
+
+    #[must_use]
+    pub fn roll_loot_for_target(
+        &self,
+        kind: LootTargetKind,
+        target: &str,
+        seed: u64,
+    ) -> Vec<ItemStack> {
+        let tables: Vec<(String, CustomLootTableDefinition)> = self
+            .lock()
+            .loot_tables
+            .iter()
+            .filter(|(_, table)| table.kind == kind && table.target == target)
+            .map(|(key, table)| (key.clone(), table.clone()))
+            .collect();
+        let mut stacks = Vec::new();
+        for (key, table) in tables {
+            let key_hash = key.bytes().fold(0xcbf2_9ce4_8422_2325u64, |acc, byte| {
+                (acc ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+            });
+            let drops = roll_table_drops(&table, seed ^ key_hash);
+            if let Ok(mut resolved) = self.build_loot_stacks(&drops) {
+                stacks.append(&mut resolved);
+            }
+        }
+        stacks
+    }
+
+    #[must_use]
+    pub fn furnace_result_for(&self, ingredient: &str) -> Option<(CustomItemDefinition, u32)> {
+        let wanted = canonical_material(ingredient);
+        let state = self.lock();
+        for item in state.items.values() {
+            if let Some(RecipeSpec::Furnace {
+                ingredient: recipe_ingredient,
+                result_amount,
+                ..
+            }) = &item.recipe
+                && canonical_material(recipe_ingredient) == wanted
+            {
+                return Some((item.clone(), u32::from(*result_amount)));
+            }
+        }
+        None
+    }
+
+    #[must_use]
+    pub fn anvil_result_for(&self, base: &str, addition: &str) -> Option<CustomItemDefinition> {
+        let wanted_base = canonical_material(base);
+        let wanted_addition = canonical_material(addition);
+        let state = self.lock();
+        state.items.values().find_map(|item| {
+            if let Some(RecipeSpec::Anvil {
+                base: recipe_base,
+                addition: recipe_addition,
+                ..
+            }) = &item.recipe
+                && canonical_material(recipe_base) == wanted_base
+                && canonical_material(recipe_addition) == wanted_addition
+            {
+                return Some(item.clone());
+            }
+            None
+        })
+    }
+
+    pub fn apply_custom_durability(
+        &self,
+        stack: &mut ItemStack,
+        amount: u32,
+    ) -> Option<DurabilityOutcome> {
+        if stack.components.unbreakable || amount == 0 {
+            return None;
+        }
+        let key = identify_custom_item(stack)?;
+        let item = self.item(&key)?;
+        let max_damage = item.durability?;
+        let current = stack.components.damage.unwrap_or(0);
+        let damage = current.saturating_add(amount).min(max_damage);
+        stack.components.damage = Some(damage);
+        stack.components.max_damage = Some(max_damage);
+        let broken = damage >= max_damage;
+        let mut state = self.lock();
+        state.total_durability_damage = state
+            .total_durability_damage
+            .saturating_add(u64::from(amount));
+        if broken {
+            state.total_items_broken = state.total_items_broken.saturating_add(1);
+        }
+        state.revision = state.revision.saturating_add(1);
+        drop(state);
+        self.persist_state_async();
+        Some(DurabilityOutcome {
+            damage,
+            max_damage,
+            broken,
+        })
+    }
+
+    pub fn repair_custom_item(&self, stack: &mut ItemStack, material: &str) -> Option<u32> {
+        if stack.components.unbreakable {
+            return None;
+        }
+        let key = identify_custom_item(stack)?;
+        let item = self.item(&key)?;
+        let max_damage = item.durability?;
+        let effective_material = item.repair_material.as_deref().unwrap_or(&item.material);
+        if canonical_material(effective_material) != canonical_material(material) {
+            return None;
+        }
+        let current = stack.components.damage.unwrap_or(0).min(max_damage);
+        if current == 0 {
+            return None;
+        }
+        let amount = if item.repair_amount > 0 {
+            item.repair_amount
+        } else {
+            max_damage.div_ceil(4).max(1)
+        };
+        let damage = current.saturating_sub(amount);
+        stack.components.damage = Some(damage);
+        stack.components.max_damage = Some(max_damage);
+        let mut state = self.lock();
+        state.total_repairs = state.total_repairs.saturating_add(1);
+        state.revision = state.revision.saturating_add(1);
+        drop(state);
+        self.persist_state_async();
+        Some(damage)
+    }
+
+    #[must_use]
+    pub fn combine_repair(&self, base: &ItemStack, sacrifice: &ItemStack) -> Option<ItemStack> {
+        let base_key = identify_custom_item(base)?;
+        let sacrifice_key = identify_custom_item(sacrifice)?;
+        if base_key != sacrifice_key {
+            return None;
+        }
+        let item = self.item(&base_key)?;
+        let max_damage = item.durability?;
+        let max = u64::from(max_damage);
+        let base_damage = u64::from(base.components.damage.unwrap_or(0).min(max_damage));
+        let sacrifice_damage = u64::from(sacrifice.components.damage.unwrap_or(0).min(max_damage));
+        let remaining = (max - base_damage)
+            .saturating_add(max - sacrifice_damage)
+            .saturating_add(max * 12 / 100)
+            .min(max);
+        let new_damage = u32::try_from(max.saturating_sub(remaining)).unwrap_or(max_damage);
+        let mut repaired = base.clone();
+        repaired.components.damage = Some(new_damage);
+        repaired.components.max_damage = Some(max_damage);
+        if new_damage < base.components.damage.unwrap_or(0) {
+            let mut state = self.lock();
+            state.total_repairs = state.total_repairs.saturating_add(1);
+            state.revision = state.revision.saturating_add(1);
+            drop(state);
+            self.persist_state_async();
+        }
+        Some(repaired)
+    }
+
+    pub fn trigger_ability(
+        &self,
+        server: &mut dyn ServerContext,
+        player: PlayerId,
+        stack: &ItemStack,
+        trigger: AbilityTrigger,
+        now_ms: u64,
+    ) -> Option<AbilityOutcome> {
+        let key = identify_custom_item(stack)?;
+        let item = self.item(&key)?;
+        let mut outcome = AbilityOutcome {
+            triggered: Vec::new(),
+            skipped_cooldown: Vec::new(),
+        };
+        let mut to_run = Vec::new();
+        {
+            let mut state = self.lock();
+            for ability in item
+                .abilities
+                .iter()
+                .filter(|ability| ability.trigger == trigger)
+                .cloned()
+            {
+                let cooldown_key = format!("{}:{}:{}", player.0, key, ability.id);
+                if let Some(ready_at) = state.ability_cooldowns.get(&cooldown_key)
+                    && *ready_at > now_ms
+                {
+                    outcome.skipped_cooldown.push(ability.id.clone());
+                    state.ability_cooldown_hits = state.ability_cooldown_hits.saturating_add(1);
+                    continue;
+                }
+                if ability.cooldown_ms > 0 {
+                    if state.ability_cooldowns.len() >= MAX_ABILITIES_COOLDOWNS {
+                        state.ability_cooldowns.retain(|_, ready| *ready > now_ms);
+                        if state.ability_cooldowns.len() >= MAX_ABILITIES_COOLDOWNS
+                            && let Some(oldest) = state.ability_cooldowns.keys().next().cloned()
+                        {
+                            state.ability_cooldowns.remove(&oldest);
+                        }
+                    }
+                    state
+                        .ability_cooldowns
+                        .insert(cooldown_key, now_ms.saturating_add(ability.cooldown_ms));
+                }
+                outcome.triggered.push(ability.id.clone());
+                to_run.push(ability);
+            }
+            if !outcome.triggered.is_empty() {
+                state.total_ability_triggers = state
+                    .total_ability_triggers
+                    .saturating_add(outcome.triggered.len() as u64);
+                state.revision = state.revision.saturating_add(1);
+            }
+        }
+        if !outcome.triggered.is_empty() || !outcome.skipped_cooldown.is_empty() {
+            self.persist_state_async();
+        }
+        if !to_run.is_empty() {
+            let _ = server.with_player(player, &mut |player_view| {
+                for ability in &to_run {
+                    if let Some(message) = &ability.message {
+                        player_view.send_component(&Component::text(message.clone()));
+                    }
+                    if let Some(command) = &ability.command {
+                        let rendered = command.replace("%player%", player_view.name());
+                        let _ = player_view.perform_command(&rendered);
+                    }
+                }
+            });
+        }
+        Some(outcome)
+    }
+
+    pub fn export_resource_pack_async(&self) -> Result<PackExportJob, CustomItemError> {
+        let dir = self
+            .data_dir
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .ok_or(CustomItemError::InvalidDocument)?;
+        let manifest = self.pack_manifest();
+        let job_manifest = manifest.clone();
+        let join = std::thread::spawn(move || {
+            for file in &manifest.files {
+                let relative = Path::new("resource-pack").join(&file.path);
+                let path = confined_write_path(&dir, &relative)
+                    .map_err(|err| format!("resolve pack file: {err}"))?;
+                atomic_write(&path, file.content.as_bytes())
+                    .map_err(|err| format!("write {}: {err}", path.display()))?;
+            }
+            Ok(manifest.files.len())
+        });
+        Ok(PackExportJob {
+            join,
+            manifest: job_manifest,
+        })
     }
 
     pub fn register_item(&self, item: CustomItemDefinition) -> Result<(), CustomItemError> {
@@ -1094,6 +1898,38 @@ impl CustomItemsService {
         Ok(())
     }
 
+    pub fn register_loot_table(
+        &self,
+        table: CustomLootTableDefinition,
+    ) -> Result<(), CustomItemError> {
+        table.validate()?;
+        let key = table.key.as_string();
+        let mut state = self.lock();
+        if state.loot_tables.contains_key(&key) {
+            return Err(CustomItemError::DuplicateLootTable);
+        }
+        if state.loot_tables.len() >= MAX_LOOT_TABLES {
+            return Err(CustomItemError::TooManyLootTables);
+        }
+        Self::validate_loot_table_references(&state.items, &table)?;
+        state.loot_tables.insert(key, table);
+        state.revision = state.revision.saturating_add(1);
+        drop(state);
+        self.persist_state_async();
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn loot_table(&self, key: &str) -> Option<CustomLootTableDefinition> {
+        let canonical = CustomKey::parse(key).ok()?.as_string();
+        self.lock().loot_tables.get(&canonical).cloned()
+    }
+
+    #[must_use]
+    pub fn loot_tables(&self) -> Vec<CustomLootTableDefinition> {
+        self.lock().loot_tables.values().cloned().collect()
+    }
+
     #[must_use]
     pub fn item(&self, key: &str) -> Option<CustomItemDefinition> {
         let canonical = CustomKey::parse(key).ok()?.as_string();
@@ -1116,15 +1952,46 @@ impl CustomItemsService {
         self.lock().blocks.values().cloned().collect()
     }
 
+    fn validate_loot_table_references(
+        items: &BTreeMap<String, CustomItemDefinition>,
+        table: &CustomLootTableDefinition,
+    ) -> Result<(), CustomItemError> {
+        for entry in &table.entries {
+            let canonical = CustomKey::parse(&entry.item)
+                .map_err(|_| CustomItemError::InvalidLootTable)?
+                .as_string();
+            if !items.contains_key(&canonical)
+                && (!canonical.starts_with("minecraft:") || MaterialId::parse(&entry.item).is_err())
+            {
+                return Err(CustomItemError::InvalidReference);
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_loot_references(
+        items: &BTreeMap<String, CustomItemDefinition>,
+        tables: &BTreeMap<String, CustomLootTableDefinition>,
+    ) -> Result<(), CustomItemError> {
+        for table in tables.values() {
+            Self::validate_loot_table_references(items, table)?;
+        }
+        Ok(())
+    }
+
     fn validate_registry(
         items: &BTreeMap<String, CustomItemDefinition>,
         blocks: &BTreeMap<String, CustomBlockDefinition>,
+        loot_tables: &BTreeMap<String, CustomLootTableDefinition>,
     ) -> Result<(), CustomItemError> {
         if items.len() > MAX_ITEMS {
             return Err(CustomItemError::TooManyItems);
         }
         if blocks.len() > MAX_BLOCKS {
             return Err(CustomItemError::TooManyBlocks);
+        }
+        if loot_tables.len() > MAX_LOOT_TABLES {
+            return Err(CustomItemError::TooManyLootTables);
         }
         for item in items.values() {
             item.validate()?;
@@ -1137,6 +2004,10 @@ impl CustomItemsService {
                 return Err(CustomItemError::InvalidReference);
             }
         }
+        for table in loot_tables.values() {
+            table.validate()?;
+        }
+        Self::validate_loot_references(items, loot_tables)?;
         Ok(())
     }
 
@@ -1144,6 +2015,15 @@ impl CustomItemsService {
         &self,
         items: Vec<CustomItemDefinition>,
         blocks: Vec<CustomBlockDefinition>,
+    ) -> Result<RegistrySummary, CustomItemError> {
+        self.load_registry_with_loot(items, blocks, Vec::new())
+    }
+
+    pub fn load_registry_with_loot(
+        &self,
+        items: Vec<CustomItemDefinition>,
+        blocks: Vec<CustomBlockDefinition>,
+        loot_tables: Vec<CustomLootTableDefinition>,
     ) -> Result<RegistrySummary, CustomItemError> {
         let mut item_map = BTreeMap::new();
         for item in items {
@@ -1163,19 +2043,32 @@ impl CustomItemsService {
             }
             block_map.insert(key, block);
         }
-        Self::validate_registry(&item_map, &block_map)?;
+        let mut table_map = BTreeMap::new();
+        for table in loot_tables {
+            table.validate()?;
+            let key = table.key.as_string();
+            if table_map.contains_key(&key) {
+                return Err(CustomItemError::DuplicateLootTable);
+            }
+            table_map.insert(key, table);
+        }
+        Self::validate_registry(&item_map, &block_map, &table_map)?;
         let recipes = item_map
             .values()
             .filter(|item| item.recipe.is_some())
             .count();
+        let abilities = item_map.values().map(|item| item.abilities.len()).sum();
         let mut state = self.lock();
         state.items = item_map;
         state.blocks = block_map;
+        state.loot_tables = table_map;
         state.revision = state.revision.saturating_add(1);
         let summary = RegistrySummary {
             items: state.items.len(),
             blocks: state.blocks.len(),
             recipes,
+            loot_tables: state.loot_tables.len(),
+            abilities,
             revision: state.revision,
         };
         drop(state);
@@ -1189,7 +2082,7 @@ impl CustomItemsService {
         }
         let document: RegistryDocument =
             serde_json::from_str(raw).map_err(|_| CustomItemError::InvalidDocument)?;
-        self.load_registry(document.items, document.blocks)
+        self.load_registry_with_loot(document.items, document.blocks, document.loot_tables)
     }
 
     pub fn export_json(&self) -> String {
@@ -1197,13 +2090,14 @@ impl CustomItemsService {
         let document = RegistryDocument {
             items: state.items.values().cloned().collect(),
             blocks: state.blocks.values().cloned().collect(),
+            loot_tables: state.loot_tables.values().cloned().collect(),
         };
         serde_json::to_string(&document).unwrap_or_else(|_| "{}".to_owned())
     }
 
     pub fn reload(&self) -> Result<RegistrySummary, CustomItemError> {
         let mut state = self.lock();
-        Self::validate_registry(&state.items, &state.blocks)?;
+        Self::validate_registry(&state.items, &state.blocks, &state.loot_tables)?;
         state.total_reloads = state.total_reloads.saturating_add(1);
         state.revision = state.revision.saturating_add(1);
         let recipes = state
@@ -1211,10 +2105,13 @@ impl CustomItemsService {
             .values()
             .filter(|item| item.recipe.is_some())
             .count();
+        let abilities = state.items.values().map(|item| item.abilities.len()).sum();
         let summary = RegistrySummary {
             items: state.items.len(),
             blocks: state.blocks.len(),
             recipes,
+            loot_tables: state.loot_tables.len(),
+            abilities,
             revision: state.revision,
         };
         drop(state);
@@ -1236,14 +2133,22 @@ impl CustomItemsService {
             .values()
             .filter(|item| item.recipe.is_some())
             .count();
+        let abilities = state.items.values().map(|item| item.abilities.len()).sum();
         CustomItemsPanelSnapshot {
             plugin: PLUGIN_NAME.to_owned(),
             items: state.items.len(),
             blocks: state.blocks.len(),
             recipes,
+            loot_tables: state.loot_tables.len(),
+            abilities,
             pack_files: manifest.files.len(),
             pack_digest: manifest.digest,
             total_reloads: state.total_reloads,
+            total_ability_triggers: state.total_ability_triggers,
+            ability_cooldown_hits: state.ability_cooldown_hits,
+            total_repairs: state.total_repairs,
+            total_durability_damage: state.total_durability_damage,
+            total_items_broken: state.total_items_broken,
             revision: state.revision,
         }
     }
@@ -1258,8 +2163,12 @@ impl CustomItemsService {
         let snapshot = self.panel_snapshot();
         let lines = vec![
             format!(
-                "registry: items={} blocks={} recipes={}",
-                snapshot.items, snapshot.blocks, snapshot.recipes
+                "registry: items={} blocks={} recipes={} loot_tables={} abilities={}",
+                snapshot.items,
+                snapshot.blocks,
+                snapshot.recipes,
+                snapshot.loot_tables,
+                snapshot.abilities
             ),
             format!(
                 "pack: files={} digest={}",
@@ -1273,7 +2182,14 @@ impl CustomItemsService {
                 PanelWidget::metric("items", snapshot.items as f64),
                 PanelWidget::metric("blocks", snapshot.blocks as f64),
                 PanelWidget::metric("recipes", snapshot.recipes as f64),
+                PanelWidget::metric("loot_tables", snapshot.loot_tables as f64),
+                PanelWidget::metric("abilities", snapshot.abilities as f64),
                 PanelWidget::metric("pack_files", snapshot.pack_files as f64),
+                PanelWidget::metric(
+                    "total_ability_triggers",
+                    snapshot.total_ability_triggers as f64,
+                ),
+                PanelWidget::metric("total_repairs", snapshot.total_repairs as f64),
                 PanelWidget::metric("total_reloads", snapshot.total_reloads as f64),
                 PanelWidget::log(lines),
             ])
@@ -1411,12 +2327,137 @@ fn identify_custom_block(stack: &ItemStack) -> Option<String> {
         .map(str::to_owned)
 }
 
+fn trigger_held_ability(
+    service: &CustomItemsService,
+    server: &mut dyn ServerContext,
+    player: PlayerId,
+    trigger: AbilityTrigger,
+) {
+    let mut stack: Option<ItemStack> = None;
+    let _ = server.with_player(player, &mut |player_view| {
+        stack = player_view.main_hand().cloned();
+    });
+    if let Some(stack) = stack {
+        let _ = service.trigger_ability(server, player, &stack, trigger, current_millis());
+    }
+}
+
+fn damage_held_item(
+    service: &CustomItemsService,
+    server: &mut dyn ServerContext,
+    player: PlayerId,
+    amount: u32,
+) {
+    let _ = server.with_player(player, &mut |player_view| {
+        let Some(mut stack) = player_view.main_hand().cloned() else {
+            return;
+        };
+        let Some(outcome) = service.apply_custom_durability(&mut stack, amount) else {
+            return;
+        };
+        if outcome.broken {
+            let _ = player_view.set_main_hand(None);
+            player_view.send_component(&Component::text("[CustomItems] Your item broke!"));
+        } else {
+            let _ = player_view.set_main_hand(Some(stack));
+        }
+    });
+}
+
 fn register_events(ctx: &mut PluginContext<'_>, service: Arc<CustomItemsService>) {
+    let interact_service = Arc::clone(&service);
+    ctx.subscribe::<PlayerInteractEvent>(EventPriority::Normal, move |event, server| {
+        if event.use_item_in_hand == EventResult::Deny {
+            return;
+        }
+        if !matches!(
+            event.action,
+            InteractAction::RightClickBlock | InteractAction::RightClickAir
+        ) {
+            return;
+        }
+        let mut stack = event.item.clone();
+        if stack.is_none() {
+            let _ = server.with_player(event.player, &mut |player| {
+                stack = match event.hand {
+                    EquipmentSlot::Hand => player.main_hand().cloned(),
+                    EquipmentSlot::OffHand => player.off_hand().cloned(),
+                    _ => player.main_hand().cloned(),
+                };
+            });
+        }
+        if let Some(stack) = stack {
+            let _ = interact_service.trigger_ability(
+                server,
+                event.player,
+                &stack,
+                AbilityTrigger::RightClick,
+                current_millis(),
+            );
+        }
+    });
+    let entity_interact_service = Arc::clone(&service);
+    ctx.subscribe::<PlayerInteractEntityEvent>(EventPriority::Normal, move |event, server| {
+        if event.cancelled {
+            return;
+        }
+        trigger_held_ability(
+            &entity_interact_service,
+            server,
+            event.player,
+            AbilityTrigger::RightClick,
+        );
+    });
+    let hit_service = Arc::clone(&service);
+    ctx.subscribe::<EntityDamageByEntityEvent>(EventPriority::Normal, move |event, server| {
+        if event.cancelled {
+            return;
+        }
+        let Some(attacker) = server.player_by_entity(event.damager_id) else {
+            return;
+        };
+        trigger_held_ability(&hit_service, server, attacker, AbilityTrigger::Hit);
+        damage_held_item(&hit_service, server, attacker, 1);
+    });
+    let death_service = Arc::clone(&service);
+    ctx.subscribe::<EntityDeathEvent>(EventPriority::Normal, move |event, _server| {
+        if event.cancelled {
+            return;
+        }
+        let target = event.entity_type.to_string();
+        let stacks =
+            death_service.roll_loot_for_target(LootTargetKind::Mob, &target, event.entity_id.0);
+        for stack in stacks {
+            if identify_custom_item(&stack).is_some() {
+                death_service.record_custom_drop();
+            }
+            event.drops.push(stack);
+        }
+    });
+    let smelt_service = Arc::clone(&service);
+    ctx.subscribe::<FurnaceSmeltEvent>(EventPriority::Normal, move |event, _server| {
+        if event.cancelled {
+            return;
+        }
+        let ingredient = event.source.material.to_string();
+        if let Some((item, amount)) = smelt_service.furnace_result_for(&ingredient)
+            && let Ok(stack) = build_stack(&item, u8::try_from(amount).unwrap_or(64).clamp(1, 64))
+        {
+            event.result = stack;
+        }
+    });
     let break_service = Arc::clone(&service);
     ctx.subscribe::<BlockBreakEvent>(EventPriority::Normal, move |event, server| {
         if event.cancelled {
             return;
         }
+        trigger_held_ability(
+            &break_service,
+            server,
+            event.player,
+            AbilityTrigger::BlockBreak,
+        );
+        damage_held_item(&break_service, server, event.player, 1);
         let Some(block_key) = break_service.remove_block_placement(
             event.world.as_str(),
             (event.pos.x, event.pos.y, event.pos.z),
@@ -1427,21 +2468,38 @@ fn register_events(ctx: &mut PluginContext<'_>, service: Arc<CustomItemsService>
         let Some(block) = break_service.block(&block_key) else {
             return;
         };
+        let location = Location::at(
+            event.world.clone(),
+            f64::from(event.pos.x) + 0.5,
+            f64::from(event.pos.y) + 0.5,
+            f64::from(event.pos.z) + 0.5,
+        );
         if let Some(drop_key) = &block.drop_item
             && let Some(item) = break_service.item(&drop_key.as_string())
             && let Ok(stack) = build_stack(&item, 1)
         {
             let world = event.world.clone();
-            let location = Location::at(
-                world.clone(),
-                f64::from(event.pos.x) + 0.5,
-                f64::from(event.pos.y) + 0.5,
-                f64::from(event.pos.z) + 0.5,
-            );
             let _ = server.with_world(&world, &mut |level| {
                 let _ = level.drop_item(location.clone(), stack.clone());
             });
             break_service.record_custom_drop();
+        }
+        let loot = break_service.roll_loot_for_target(
+            LootTargetKind::Block,
+            &block_key,
+            location_seed(
+                event.world.as_str(),
+                (event.pos.x, event.pos.y, event.pos.z),
+            ),
+        );
+        for stack in loot {
+            if identify_custom_item(&stack).is_some() {
+                break_service.record_custom_drop();
+            }
+            let world = event.world.clone();
+            let _ = server.with_world(&world, &mut |level| {
+                let _ = level.drop_item(location.clone(), stack.clone());
+            });
         }
     });
     let place_service = Arc::clone(&service);
@@ -1511,7 +2569,9 @@ fn handle_citem_command(
 ) -> CommandResult {
     match ctx.args.first().map(String::as_str) {
         None => {
-            let usage = format!("{CITEM_PREFIX} Usage: /citem <give|giveblock|list|pack|reload>");
+            let usage = format!(
+                "{CITEM_PREFIX} Usage: /citem <give|giveblock|list|recipes|loot|pack|reload>"
+            );
             sink.send_message(&usage);
             CommandResult::Usage(usage)
         }
@@ -1538,6 +2598,59 @@ fn handle_citem_command(
             );
             sink.send_message(&message);
             CommandResult::Ok(Some(message))
+        }
+        Some("recipes") => {
+            let recipes: Vec<String> = service
+                .items()
+                .into_iter()
+                .filter_map(|item| {
+                    item.recipe
+                        .as_ref()
+                        .map(|recipe| format!("{}:{}", item.key.as_string(), recipe.kind_name()))
+                })
+                .collect();
+            let message = if recipes.is_empty() {
+                format!("{CITEM_PREFIX} No custom recipes configured.")
+            } else {
+                format!("{CITEM_PREFIX} Recipes: {}", recipes.join(", "))
+            };
+            sink.send_message(&message);
+            CommandResult::Ok(Some(message))
+        }
+        Some("loot") => {
+            let Some(key_raw) = ctx.args.get(1) else {
+                let usage = format!("{CITEM_PREFIX} Usage: /citem loot <table> [seed]");
+                sink.send_message(&usage);
+                return CommandResult::Usage(usage);
+            };
+            let seed = ctx
+                .args
+                .get(2)
+                .and_then(|raw| raw.parse::<u64>().ok())
+                .unwrap_or(0);
+            match service.roll_loot_table(key_raw, seed) {
+                Ok(drops) => {
+                    let summary: Vec<String> = drops
+                        .iter()
+                        .map(|drop| format!("{} x{}", drop.item, drop.amount))
+                        .collect();
+                    let message = if summary.is_empty() {
+                        format!("{CITEM_PREFIX} Loot table {key_raw} rolled no drops.")
+                    } else {
+                        format!(
+                            "{CITEM_PREFIX} Loot table {key_raw} drops: {}",
+                            summary.join(", ")
+                        )
+                    };
+                    sink.send_message(&message);
+                    CommandResult::Ok(Some(message))
+                }
+                Err(err) => {
+                    let message = format!("{CITEM_PREFIX} {err}");
+                    sink.send_message(&message);
+                    CommandResult::Error(message)
+                }
+            }
         }
         Some("give") => {
             let (Some(player_raw), Some(key_raw)) = (ctx.args.get(1), ctx.args.get(2)) else {
@@ -1661,6 +2774,29 @@ fn handle_citem_command(
             CommandResult::Ok(Some(message))
         }
         Some("pack") => {
+            if ctx
+                .args
+                .get(1)
+                .is_some_and(|arg| arg.eq_ignore_ascii_case("export"))
+            {
+                match service.export_resource_pack_async() {
+                    Ok(job) => {
+                        let manifest = job.manifest();
+                        let message = format!(
+                            "{CITEM_PREFIX} Queued resource pack export of {} file(s), digest={}.",
+                            manifest.files.len(),
+                            manifest.digest
+                        );
+                        sink.send_message(&message);
+                        return CommandResult::Ok(Some(message));
+                    }
+                    Err(err) => {
+                        let message = format!("{CITEM_PREFIX} Pack export failed: {err}");
+                        sink.send_message(&message);
+                        return CommandResult::Error(message);
+                    }
+                }
+            }
             let manifest = service.pack_manifest();
             let message = format!(
                 "{CITEM_PREFIX} Pack format {} with {} file(s), digest={}.",
@@ -1674,8 +2810,8 @@ fn handle_citem_command(
         Some("reload") => match reload_registry(service, server) {
             Ok(summary) => {
                 let message = format!(
-                    "{CITEM_PREFIX} Reloaded registry: {} item(s), {} block(s), {} recipe(s).",
-                    summary.items, summary.blocks, summary.recipes
+                    "{CITEM_PREFIX} Reloaded registry: {} item(s), {} block(s), {} recipe(s), {} loot table(s).",
+                    summary.items, summary.blocks, summary.recipes, summary.loot_tables
                 );
                 sink.send_message(&message);
                 CommandResult::Ok(Some(message))
@@ -1744,7 +2880,7 @@ impl Plugin for SunriseCustomItemsPlugin {
                 .alias("customitems")
                 .permission(ADMIN_PERMISSION)
                 .description("Give and manage custom items and blocks")
-                .usage("/citem <give|giveblock|list|pack|reload>")
+                .usage("/citem <give|giveblock|list|recipes|loot|pack|reload>")
                 .subcommand(
                     CommandSpec::new("give")
                         .arg(ArgSpec::required("player"))
@@ -1758,7 +2894,13 @@ impl Plugin for SunriseCustomItemsPlugin {
                         .arg(ArgSpec::optional("amount")),
                 )
                 .subcommand(CommandSpec::new("list"))
-                .subcommand(CommandSpec::new("pack"))
+                .subcommand(CommandSpec::new("recipes"))
+                .subcommand(
+                    CommandSpec::new("loot")
+                        .arg(ArgSpec::required("table"))
+                        .arg(ArgSpec::optional("seed")),
+                )
+                .subcommand(CommandSpec::new("pack").arg(ArgSpec::optional("action")))
                 .subcommand(CommandSpec::new("reload")),
             Box::new(move |command_ctx, server, sink| {
                 handle_citem_command(&service, command_ctx, server, sink)
@@ -1835,6 +2977,15 @@ mod tests {
                 ]),
                 result_amount: 1,
             }),
+            repair_material: Some("minecraft:diamond".to_owned()),
+            repair_amount: 250,
+            abilities: vec![AbilitySpec {
+                id: "ruby_blast".to_owned(),
+                trigger: AbilityTrigger::RightClick,
+                cooldown_ms: 60_000,
+                command: Some("say %player% used ruby".to_owned()),
+                message: Some("Ruby power!".to_owned()),
+            }],
         }
     }
 
@@ -1947,10 +3098,36 @@ mod tests {
         );
     }
 
+    fn sample_loot_table() -> CustomLootTableDefinition {
+        CustomLootTableDefinition {
+            key: key("sunrise:ruby_loot"),
+            target: "minecraft:zombie".to_owned(),
+            kind: LootTargetKind::Mob,
+            rolls: 2,
+            entries: vec![
+                LootEntrySpec {
+                    item: "sunrise:ruby_sword".to_owned(),
+                    weight: 3,
+                    min_amount: 1,
+                    max_amount: 1,
+                    chance_percent: 100,
+                },
+                LootEntrySpec {
+                    item: "minecraft:diamond".to_owned(),
+                    weight: 1,
+                    min_amount: 1,
+                    max_amount: 2,
+                    chance_percent: 50,
+                },
+            ],
+        }
+    }
+
     fn registry_document() -> RegistryDocument {
         RegistryDocument {
             items: vec![sample_item()],
             blocks: vec![sample_block()],
+            loot_tables: vec![sample_loot_table()],
         }
     }
 
@@ -1977,10 +3154,12 @@ mod tests {
         assert!(paths.contains(&"pack.mcmeta"));
         assert!(paths.contains(&"assets/sunrise/customitems/ruby_sword.json"));
         assert!(paths.contains(&"assets/sunrise/models/item/ruby_sword.json"));
+        assert!(paths.contains(&"assets/sunrise/items/ruby_sword.json"));
         assert!(paths.contains(&"data/sunrise/recipe/ruby_sword.json"));
         assert!(paths.contains(&"assets/sunrise/customitems/blocks/ruby_block.json"));
         assert!(paths.contains(&"assets/sunrise/models/block/ruby_block.json"));
-        assert_eq!(paths.len(), 6);
+        assert!(paths.contains(&"assets/sunrise/items/ruby_block.json"));
+        assert_eq!(paths.len(), 8);
         let recipe = manifest
             .files
             .iter()
@@ -1990,7 +3169,12 @@ mod tests {
             .files
             .iter()
             .find(|file| file.path == "assets/sunrise/models/item/ruby_sword.json");
-        assert!(model.is_some_and(|file| file.content.contains("custom_model_data")));
+        assert!(model.is_some_and(|file| file.content.contains("textures")));
+        let item_definition = manifest
+            .files
+            .iter()
+            .find(|file| file.path == "assets/sunrise/items/ruby_sword.json");
+        assert!(item_definition.is_some_and(|file| file.content.contains("custom_model_data")));
 
         let empty = CustomItemsService::new().pack_manifest();
         assert_eq!(empty.files.len(), 1);
@@ -2235,7 +3419,9 @@ mod tests {
         assert_eq!(snapshot.items, 1);
         assert_eq!(snapshot.blocks, 1);
         assert_eq!(snapshot.recipes, 1);
-        assert_eq!(snapshot.pack_files, 6);
+        assert_eq!(snapshot.loot_tables, 0);
+        assert_eq!(snapshot.abilities, 1);
+        assert_eq!(snapshot.pack_files, 8);
         assert_eq!(snapshot.pack_digest.len(), 64);
         let json = service.panel_snapshot_json();
         let value: serde_json::Value = ok(serde_json::from_str(&json));
@@ -2266,6 +3452,400 @@ mod tests {
         assert!(manager.enable_plugin(PLUGIN_NAME, &mut host).is_ok());
         assert_eq!(manager.state(PLUGIN_NAME), Some(&PluginState::Enabled));
         assert!(manager.disable_plugin(PLUGIN_NAME, &mut host).is_ok());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn furnace_and_anvil_recipes_generate_pack_files_and_resolve() {
+        let mut furnace = sample_item();
+        furnace.key = key("sunrise:ruby_ingot");
+        furnace.material = "minecraft:diamond".to_owned();
+        furnace.recipe = Some(RecipeSpec::Furnace {
+            ingredient: "minecraft:raw_iron".to_owned(),
+            cooking_time: 200,
+            experience: 0.7,
+            result_amount: 2,
+        });
+        let mut anvil = sample_item();
+        anvil.key = key("sunrise:ruby_anvil");
+        anvil.recipe = Some(RecipeSpec::Anvil {
+            base: "sunrise:ruby_sword".to_owned(),
+            addition: "minecraft:diamond".to_owned(),
+            cost: 5,
+            result_amount: 1,
+        });
+        let service = CustomItemsService::new();
+        ok(service.register_item(furnace));
+        ok(service.register_item(anvil));
+        let manifest = service.pack_manifest();
+        let furnace_json = manifest
+            .files
+            .iter()
+            .find(|file| file.path == "data/sunrise/recipe/ruby_ingot.json")
+            .expect("furnace recipe file");
+        assert!(furnace_json.content.contains("minecraft:smelting"));
+        assert!(furnace_json.content.contains("raw_iron"));
+        let anvil_json = manifest
+            .files
+            .iter()
+            .find(|file| file.path == "data/sunrise/recipe/ruby_anvil.json")
+            .expect("anvil recipe file");
+        assert!(anvil_json.content.contains("sunrise:anvil_recipe"));
+        assert!(service.furnace_result_for("minecraft:raw_iron").is_some());
+        assert!(
+            service
+                .anvil_result_for("sunrise:ruby_sword", "minecraft:diamond")
+                .is_some()
+        );
+        assert!(
+            !RecipeSpec::Furnace {
+                ingredient: "bad".to_owned(),
+                cooking_time: 0,
+                experience: -1.0,
+                result_amount: 1,
+            }
+            .validate()
+        );
+        assert_eq!(
+            RecipeSpec::Anvil {
+                base: "sunrise:ruby_sword".to_owned(),
+                addition: "minecraft:diamond".to_owned(),
+                cost: 5,
+                result_amount: 1,
+            }
+            .kind_name(),
+            "anvil"
+        );
+    }
+
+    #[test]
+    fn custom_durability_damage_repair_and_combine() {
+        let service = CustomItemsService::new();
+        ok(service.register_item(sample_item()));
+        let item = ok(service.item("sunrise:ruby_sword").ok_or("item"));
+        let mut stack = ok(build_stack(&item, 1));
+        ok(service
+            .apply_custom_durability(&mut stack, 400)
+            .ok_or("damage"));
+        assert_eq!(stack.components.damage, Some(400));
+        assert_eq!(
+            service.repair_custom_item(&mut stack, "minecraft:iron_ingot"),
+            None
+        );
+        assert_eq!(
+            service.repair_custom_item(&mut stack, "minecraft:diamond"),
+            Some(150)
+        );
+        assert_eq!(stack.components.damage, Some(150));
+        let mut sacrifice = ok(build_stack(&item, 1));
+        ok(service
+            .apply_custom_durability(&mut sacrifice, 300)
+            .ok_or("damage"));
+        let repaired = ok(service.combine_repair(&stack, &sacrifice).ok_or("combine"));
+        let repaired_damage = repaired.components.damage.unwrap_or(0);
+        assert!(repaired_damage < 150);
+        let broken = ok(service
+            .apply_custom_durability(&mut stack, 10_000)
+            .ok_or("break"));
+        assert!(broken.broken);
+        assert_eq!(broken.damage, 1561);
+        let snapshot = service.panel_snapshot();
+        assert_eq!(snapshot.total_repairs, 2);
+        assert_eq!(snapshot.total_items_broken, 1);
+        assert!(snapshot.total_durability_damage >= 10_400);
+    }
+
+    #[test]
+    fn abilities_trigger_events_apply_cooldowns_and_messages() {
+        use sunrise_plugin_sdk::event::dispatch_event;
+        use sunrise_plugin_sdk::events::player::PlayerInteractEvent;
+        use sunrise_plugin_sdk::spatial::BlockPos;
+
+        let dir = temp_dir("abilities");
+        let mut host = LiveServerHost::new();
+        host.server_mut().set_data_dir(dir.clone());
+        let world = ok(sunrise_plugin_sdk::identity::WorldId::new("world"));
+        let player_id = PlayerId::new(9);
+        host.server_mut().add_player(MockPlayer::new(
+            player_id,
+            "Steve",
+            Location::at(world.clone(), 0.0, 64.0, 0.0),
+        ));
+        let service = CustomItemsService::new();
+        service.set_data_dir(dir.clone());
+        ok(service.register_item(sample_item()));
+        let stack = ok(build_stack(
+            &ok(service.item("sunrise:ruby_sword").ok_or("item")),
+            1,
+        ));
+        assert!(host.server_mut().with_player(player_id, &mut |player| {
+            let _ = player.set_main_hand(Some(stack.clone()));
+        }));
+        let plugin = SunriseCustomItemsPlugin::with_service(Arc::new(service));
+        let service = plugin.service();
+        let mut manager = PluginManager::new();
+        assert!(manager.register(Box::new(plugin)).is_ok());
+        assert!(manager.enable_plugin(PLUGIN_NAME, &mut host).is_ok());
+
+        let mut interact = PlayerInteractEvent {
+            player: player_id,
+            world: world.clone(),
+            action: InteractAction::RightClickAir,
+            hand: EquipmentSlot::Hand,
+            clicked_block: None,
+            block_face: None,
+            item: Some(stack.clone()),
+            use_interacted_block: EventResult::Default,
+            use_item_in_hand: EventResult::Default,
+        };
+        ok(dispatch_event(&mut host, &mut interact));
+        let mock = ok(host.server().mock_player(player_id).ok_or("player"));
+        assert!(
+            mock.performed_commands()
+                .iter()
+                .any(|cmd| cmd.as_str() == "say Steve used ruby")
+        );
+        assert!(
+            mock.sent_components()
+                .iter()
+                .any(|component| component.to_plain_text().contains("Ruby power"))
+        );
+        assert_eq!(service.panel_snapshot().total_ability_triggers, 1);
+
+        let mut second = interact.clone();
+        second.clicked_block = Some(BlockPos::new(0, 64, 0));
+        second.action = InteractAction::RightClickBlock;
+        ok(dispatch_event(&mut host, &mut second));
+        assert_eq!(service.panel_snapshot().total_ability_triggers, 1);
+        assert_eq!(service.panel_snapshot().ability_cooldown_hits, 1);
+
+        let direct = ok(service
+            .trigger_ability(&mut host, player_id, &stack, AbilityTrigger::Hit, 2_000)
+            .ok_or("outcome"));
+        assert!(direct.triggered.is_empty());
+        assert!(
+            service
+                .trigger_ability(
+                    &mut host,
+                    player_id,
+                    &stack,
+                    AbilityTrigger::RightClick,
+                    current_millis().saturating_add(61_000)
+                )
+                .is_some()
+        );
+        assert_eq!(service.panel_snapshot().total_ability_triggers, 2);
+        assert!(manager.disable_plugin(PLUGIN_NAME, &mut host).is_ok());
+        let _ = std::fs::remove_dir_all(dir);
+        assert_eq!(
+            AbilityTrigger::from_name("mine"),
+            Some(AbilityTrigger::BlockBreak)
+        );
+        assert_eq!(AbilityTrigger::from_name("bogus"), None);
+        let invalid = AbilitySpec {
+            id: "bad id".to_owned(),
+            trigger: AbilityTrigger::Hit,
+            cooldown_ms: 0,
+            command: None,
+            message: None,
+        };
+        assert_eq!(invalid.validate(), Err(CustomItemError::InvalidAbility));
+    }
+
+    #[test]
+    fn loot_tables_roll_deterministically_and_drop_from_blocks_and_mobs() {
+        use sunrise_plugin_sdk::event::dispatch_event;
+        use sunrise_plugin_sdk::events::block::BlockBreakEvent;
+        use sunrise_plugin_sdk::events::entity::EntityDeathEvent;
+        use sunrise_plugin_sdk::identity::WorldId;
+        use sunrise_plugin_sdk::item::MaterialId;
+        use sunrise_plugin_sdk::spatial::BlockPos;
+        use sunrise_plugin_sdk::world::{BlockState, MockWorld, World};
+
+        let service = CustomItemsService::new();
+        ok(service.register_item(sample_item()));
+        ok(service.register_block(sample_block()));
+        ok(service.register_loot_table(CustomLootTableDefinition {
+            key: key("sunrise:ruby_block_loot"),
+            target: "sunrise:ruby_block".to_owned(),
+            kind: LootTargetKind::Block,
+            rolls: 1,
+            entries: vec![LootEntrySpec {
+                item: "sunrise:ruby_sword".to_owned(),
+                weight: 1,
+                min_amount: 1,
+                max_amount: 1,
+                chance_percent: 100,
+            }],
+        }));
+        ok(service.register_loot_table(sample_loot_table()));
+        let first = ok(service.roll_loot_table("sunrise:ruby_loot", 42));
+        let second = ok(service.roll_loot_table("sunrise:ruby_loot", 42));
+        assert_eq!(first, second);
+        assert!(!first.is_empty());
+        assert!(
+            first
+                .iter()
+                .all(|drop| drop.item == "sunrise:ruby_sword" || drop.item == "minecraft:diamond")
+        );
+        let stacks = ok(service.loot_stacks_for_seed("sunrise:ruby_loot", 7));
+        assert!(!stacks.is_empty());
+        let block_stacks =
+            service.roll_loot_for_target(LootTargetKind::Block, "sunrise:ruby_block", 1);
+        assert!(!block_stacks.is_empty());
+        assert_eq!(
+            identify_custom_item(&block_stacks[0]).as_deref(),
+            Some("sunrise:ruby_sword")
+        );
+        assert_eq!(
+            service.roll_loot_table("sunrise:missing", 1),
+            Err(CustomItemError::InvalidLootTable)
+        );
+        let mut invalid = sample_loot_table();
+        invalid.entries.clear();
+        assert_eq!(invalid.validate(), Err(CustomItemError::InvalidLootTable));
+        let mut bad_ref = sample_loot_table();
+        bad_ref.key = key("sunrise:bad_loot");
+        bad_ref.entries[0].item = "sunrise:missing".to_owned();
+        assert_eq!(
+            service.register_loot_table(bad_ref),
+            Err(CustomItemError::InvalidReference)
+        );
+
+        let dir = temp_dir("loot-events");
+        let mut host = LiveServerHost::new();
+        host.server_mut().set_data_dir(dir.clone());
+        let world = ok(WorldId::new("world"));
+        let mut mock_world = MockWorld::new(world.clone());
+        ok(mock_world.set_block(
+            BlockPos::new(0, 64, 0),
+            BlockState::new(MaterialId::vanilla("diamond_block")),
+        ));
+        host.server_mut().add_world(mock_world);
+        let player_id = PlayerId::new(1);
+        host.server_mut().add_player(MockPlayer::new(
+            player_id,
+            "Steve",
+            Location::at(world.clone(), 0.0, 64.0, 0.0),
+        ));
+        let plugin = SunriseCustomItemsPlugin::new();
+        let service = plugin.service();
+        let mut manager = PluginManager::new();
+        assert!(manager.register(Box::new(plugin)).is_ok());
+        assert!(manager.enable_plugin(PLUGIN_NAME, &mut host).is_ok());
+        ok(service.register_item(sample_item()));
+        ok(service.register_block(sample_block()));
+        ok(service.register_loot_table(CustomLootTableDefinition {
+            key: key("sunrise:ruby_block_loot"),
+            target: "sunrise:ruby_block".to_owned(),
+            kind: LootTargetKind::Block,
+            rolls: 1,
+            entries: vec![LootEntrySpec {
+                item: "sunrise:ruby_sword".to_owned(),
+                weight: 1,
+                min_amount: 1,
+                max_amount: 1,
+                chance_percent: 100,
+            }],
+        }));
+        ok(service.register_loot_table(sample_loot_table()));
+        let block_stack = ok(build_block_stack(
+            &ok(service.block("sunrise:ruby_block").ok_or("block")),
+            1,
+        ));
+        assert!(host.server_mut().with_player(player_id, &mut |player| {
+            let _ = player.set_main_hand(Some(block_stack.clone()));
+        }));
+        let pos = BlockPos::new(0, 64, 0);
+        let mut place = BlockPlaceEvent {
+            pos,
+            world: world.clone(),
+            block: BlockState::new(MaterialId::vanilla("diamond_block")),
+            replaced_state: BlockState::air(),
+            player: player_id,
+            hand: EquipmentSlot::Hand,
+            cancelled: false,
+        };
+        ok(dispatch_event(&mut host, &mut place));
+        let mut brk = BlockBreakEvent {
+            pos,
+            world: world.clone(),
+            block: BlockState::new(MaterialId::vanilla("diamond_block")),
+            player: player_id,
+            drop_items: true,
+            exp_to_drop: 0,
+            cancelled: false,
+        };
+        ok(dispatch_event(&mut host, &mut brk));
+        assert!(service.custom_drops() >= 2);
+
+        let mut death = EntityDeathEvent {
+            entity_id: sunrise_plugin_sdk::entity::EntityId::new(77),
+            entity_type: ok(sunrise_plugin_sdk::pdc::NamespacedKey::minecraft("zombie")),
+            drops: Vec::new(),
+            dropped_exp: 0,
+            cancelled: false,
+        };
+        ok(dispatch_event(&mut host, &mut death));
+        assert!(!death.drops.is_empty());
+        assert!(manager.disable_plugin(PLUGIN_NAME, &mut host).is_ok());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn resource_pack_manifest_exports_confined_files_with_custom_model_data() {
+        let dir = temp_dir("pack-export");
+        let service = CustomItemsService::new();
+        service.set_data_dir(dir.clone());
+        ok(service.register_item(sample_item()));
+        ok(service.register_block(sample_block()));
+        ok(service.register_loot_table(sample_loot_table()));
+        let manifest = service.pack_manifest();
+        let loot_file = manifest
+            .files
+            .iter()
+            .find(|file| file.path == "data/sunrise/custom_loot/ruby_loot.json");
+        assert!(loot_file.is_some());
+        let job = ok(service.export_resource_pack_async());
+        let count = ok(job.join());
+        assert_eq!(count, manifest.files.len());
+        let item_def = dir.join("resource-pack/assets/sunrise/items/ruby_sword.json");
+        let raw = std::fs::read_to_string(item_def).expect("item definition");
+        assert!(raw.contains("custom_model_data"));
+        assert!(raw.contains("1001"));
+        assert!(dir.join("resource-pack/pack.mcmeta").exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn crash_restart_restores_loot_tables_and_feature_counters() {
+        let dir = temp_dir("feature-restart");
+        let service = CustomItemsService::new();
+        service.set_data_dir(dir.clone());
+        ok(service.register_item(sample_item()));
+        ok(service.register_block(sample_block()));
+        ok(service.register_loot_table(sample_loot_table()));
+        let item = ok(service.item("sunrise:ruby_sword").ok_or("item"));
+        let mut stack = ok(build_stack(&item, 1));
+        ok(service
+            .apply_custom_durability(&mut stack, 100)
+            .ok_or("damage"));
+        ok(service
+            .repair_custom_item(&mut stack, "minecraft:diamond")
+            .ok_or("repair"));
+        service.persist_state().expect("persist");
+
+        let restarted = CustomItemsService::new();
+        restarted.set_data_dir(dir.clone());
+        assert!(ok(restarted.load_state()));
+        assert!(restarted.loot_table("sunrise:ruby_loot").is_some());
+        let snapshot = restarted.panel_snapshot();
+        assert_eq!(snapshot.loot_tables, 1);
+        assert_eq!(snapshot.total_repairs, 1);
+        assert!(snapshot.total_durability_damage >= 100);
+        let summary = ok(restarted.reload());
+        assert_eq!(summary.loot_tables, 1);
+        assert_eq!(summary.abilities, 1);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

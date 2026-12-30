@@ -3,10 +3,13 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use sunrise_plugin_sdk::admin_panel::{PanelDescriptor, PanelWidget};
@@ -33,6 +36,9 @@ pub const ADMIN_PERMISSION: &str = "sunrise.webmap.admin";
 pub const EXPORT_PERMISSION: &str = "sunrise.webmap.export";
 pub const CONFIG_PATH: &str = "webmap.toml";
 pub const STATE_FILE: &str = "webmap-state.json";
+pub const DIRTY_JOURNAL_FILE: &str = "dirty-chunks.jsonl";
+pub const MAX_DIRTY_JOURNAL_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_DIRTY_JOURNAL_ENTRIES: usize = 100_000;
 const STATE_VERSION: u32 = 1;
 pub const DEFAULT_TILE_RESOLUTION: usize = 32;
 pub const MAX_TILE_RESOLUTION: usize = 64;
@@ -50,7 +56,18 @@ pub const MAX_LABEL_LEN: usize = 64;
 pub const MAX_DIMENSION_LEN: usize = 64;
 pub const MAX_PLAYER_NAME: usize = 32;
 pub const MAX_PLAYERS: usize = 4_096;
+pub const MAX_LIVE_MARKERS: usize = 4_096;
+pub const MAX_LIVE_ID: usize = 64;
 pub const MAX_COORD: f64 = 30_000_000.0;
+pub const MAX_ZOOM_LEVEL: u8 = 4;
+pub const BASE_ZOOM_LEVEL: u8 = 4;
+pub const MAX_HTTP_REQUEST_BYTES: usize = 8_192;
+pub const MAX_HTTP_HEADER_COUNT: usize = 64;
+pub const MAX_HTTP_QUERY_LEN: usize = 512;
+pub const DEFAULT_HTTP_BIND: &str = "127.0.0.1:8787";
+pub const DEFAULT_HTTP_RATE_LIMIT: usize = 120;
+pub const DEFAULT_HTTP_MAX_RESPONSE_BYTES: usize = 262_144;
+pub const MAX_HTTP_MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
 fn current_millis() -> u64 {
     SystemTime::now()
@@ -66,6 +83,12 @@ pub struct WebmapConfig {
     pub tile_resolution: usize,
     pub max_tile_bytes: usize,
     pub max_exports_per_minute: usize,
+    pub http_enabled: bool,
+    pub http_bind: String,
+    pub http_auth_token: String,
+    pub http_rate_limit_per_minute: usize,
+    pub http_max_response_bytes: usize,
+    pub http_cors_origin: String,
 }
 
 impl Default for WebmapConfig {
@@ -75,6 +98,12 @@ impl Default for WebmapConfig {
             tile_resolution: DEFAULT_TILE_RESOLUTION,
             max_tile_bytes: 262_144,
             max_exports_per_minute: 12,
+            http_enabled: false,
+            http_bind: DEFAULT_HTTP_BIND.to_owned(),
+            http_auth_token: String::new(),
+            http_rate_limit_per_minute: DEFAULT_HTTP_RATE_LIMIT,
+            http_max_response_bytes: DEFAULT_HTTP_MAX_RESPONSE_BYTES,
+            http_cors_origin: "*".to_owned(),
         }
     }
 }
@@ -85,8 +114,37 @@ impl WebmapConfig {
         self.tile_resolution = self.tile_resolution.clamp(8, MAX_TILE_RESOLUTION);
         self.max_tile_bytes = self.max_tile_bytes.clamp(1_024, MAX_TILE_BYTES_LIMIT);
         self.max_exports_per_minute = self.max_exports_per_minute.clamp(1, 120);
+        self.http_rate_limit_per_minute = self.http_rate_limit_per_minute.clamp(1, 10_000);
+        self.http_max_response_bytes = self
+            .http_max_response_bytes
+            .clamp(1_024, MAX_HTTP_MAX_RESPONSE_BYTES);
+        self.http_bind = self.http_bind.trim().to_owned();
+        if self.http_bind.is_empty() {
+            self.http_bind = DEFAULT_HTTP_BIND.to_owned();
+        }
+        self.http_cors_origin = self.http_cors_origin.trim().to_owned();
+        if self.http_cors_origin.is_empty() || !valid_header_value(&self.http_cors_origin) {
+            self.http_cors_origin = "*".to_owned();
+        }
+        self.http_auth_token = self.http_auth_token.trim().to_owned();
+        if self.http_auth_token.chars().count() > 128 || !valid_header_value(&self.http_auth_token)
+        {
+            self.http_auth_token.clear();
+        }
         self
     }
+
+    #[must_use]
+    pub fn validate_bind(&self) -> bool {
+        self.http_bind.parse::<SocketAddr>().is_ok() || self.http_bind.to_socket_addrs().is_ok()
+    }
+}
+
+fn valid_header_value(value: &str) -> bool {
+    !value.is_empty()
+        && !value
+            .bytes()
+            .any(|byte| byte == b'\r' || byte == b'\n' || byte == 0)
 }
 
 pub fn load_config(store: &dyn ConfigStore) -> SdkResult<WebmapConfig> {
@@ -127,6 +185,8 @@ pub enum WebmapError {
     TileTooLarge,
     InvalidTileCoord,
     ExportFailed,
+    JournalFailed,
+    HttpFailed,
 }
 
 impl fmt::Display for WebmapError {
@@ -152,6 +212,8 @@ impl fmt::Display for WebmapError {
             Self::TileTooLarge => f.write_str("tile exceeds configured size limit"),
             Self::InvalidTileCoord => f.write_str("tile coordinates are out of range"),
             Self::ExportFailed => f.write_str("tile export failed"),
+            Self::JournalFailed => f.write_str("dirty chunk journal failed"),
+            Self::HttpFailed => f.write_str("http endpoint failed"),
         }
     }
 }
@@ -209,6 +271,41 @@ impl Projection {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum Palette {
+    #[default]
+    TopDown,
+    Isometric,
+}
+
+impl Palette {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::TopDown => "top_down",
+            Self::Isometric => "isometric",
+        }
+    }
+
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "top_down" | "topdown" | "top-down" | "flat" | "2d" => Some(Self::TopDown),
+            "isometric" | "iso" => Some(Self::Isometric),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn from_projection(projection: Projection) -> Self {
+        match projection {
+            Projection::Flat => Self::TopDown,
+            Projection::Isometric => Self::Isometric,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum MarkerKind {
     Spawn,
     Warp,
@@ -245,6 +342,126 @@ pub struct DirtyTile {
     pub world: String,
     pub tile_x: i32,
     pub tile_z: i32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirtyJournalEntry {
+    pub world: String,
+    pub tile_x: i32,
+    pub tile_z: i32,
+    pub version: u64,
+}
+
+pub struct DirtyFlushJob {
+    join: JoinHandle<Result<usize, String>>,
+    flushed: Vec<DirtyTile>,
+}
+
+impl DirtyFlushJob {
+    #[must_use]
+    pub fn flushed(&self) -> &[DirtyTile] {
+        &self.flushed
+    }
+
+    pub fn join(self) -> Result<usize, String> {
+        match self.join.join() {
+            Ok(result) => result,
+            Err(_) => Err("dirty journal worker panicked".to_owned()),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ZoomTileView {
+    pub world: String,
+    pub zoom: u8,
+    pub tile_x: i32,
+    pub tile_z: i32,
+    pub span_blocks: i32,
+    pub min_block_x: i32,
+    pub min_block_z: i32,
+    pub max_block_x: i32,
+    pub max_block_z: i32,
+    pub version: u64,
+    pub dirty: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LiveMarkerKind {
+    WorldGuard,
+    Claims,
+    Homes,
+    Warps,
+    Players,
+}
+
+impl LiveMarkerKind {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::WorldGuard => "worldguard",
+            Self::Claims => "claims",
+            Self::Homes => "homes",
+            Self::Warps => "warps",
+            Self::Players => "players",
+        }
+    }
+
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "worldguard" | "wg" | "regions" => Some(Self::WorldGuard),
+            "claims" | "claim" => Some(Self::Claims),
+            "homes" | "home" => Some(Self::Homes),
+            "warps" | "warp" => Some(Self::Warps),
+            "players" | "player" => Some(Self::Players),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct LiveMarker {
+    pub source: LiveMarkerKind,
+    pub id: String,
+    pub world: String,
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub label: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct LiveMarkerInput {
+    pub id: String,
+    pub world: String,
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub label: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HttpResponse {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+impl HttpResponse {
+    #[must_use]
+    pub fn body_text(&self) -> String {
+        String::from_utf8_lossy(&self.body).into_owned()
+    }
+
+    #[must_use]
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -293,6 +510,7 @@ pub struct TileExport {
     pub tile_x: i32,
     pub tile_z: i32,
     pub resolution: usize,
+    pub palette: Palette,
     pub path: String,
     pub bytes: usize,
 }
@@ -325,11 +543,22 @@ struct StoredTile {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+struct StoredZoomTile {
+    zoom: u8,
+    tile_x: i32,
+    tile_z: i32,
+    version: u64,
+    dirty: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct StoredWorld {
     name: String,
     dimension: String,
     projection: Projection,
     tiles: Vec<StoredTile>,
+    #[serde(default)]
+    zoom_tiles: Vec<StoredZoomTile>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -366,14 +595,18 @@ pub struct WebmapPanelSnapshot {
     pub plugin: String,
     pub worlds: usize,
     pub tiles: usize,
+    pub zoom_tiles: usize,
     pub dirty_tiles: usize,
     pub markers: usize,
+    pub live_markers: usize,
     pub players_total: usize,
     pub players_visible: usize,
     pub total_tile_marks: u64,
     pub total_dirty_flushes: u64,
     pub total_tile_exports: u64,
     pub rejected_exports: u64,
+    pub http_requests: u64,
+    pub http_rejected: u64,
     pub revision: u64,
 }
 
@@ -382,6 +615,7 @@ struct WorldIndex {
     dimension: String,
     projection: Projection,
     tiles: BTreeMap<(i32, i32), TileRecord>,
+    zoom_tiles: BTreeMap<(u8, i32, i32), TileRecord>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -434,12 +668,16 @@ struct WebmapState {
     worlds: BTreeMap<String, WorldIndex>,
     dirty: BTreeSet<DirtyTile>,
     markers: BTreeMap<String, MarkerRecord>,
+    live_markers: BTreeMap<(LiveMarkerKind, String), MarkerRecord>,
     players: BTreeMap<PlayerId, PlayerPin>,
     export_times: VecDeque<u64>,
+    http_times: VecDeque<u64>,
     total_tile_marks: u64,
     total_dirty_flushes: u64,
     total_tile_exports: u64,
     rejected_exports: u64,
+    http_requests: u64,
+    http_rejected: u64,
     revision: u64,
 }
 
@@ -450,15 +688,25 @@ impl Default for WebmapState {
             worlds: BTreeMap::new(),
             dirty: BTreeSet::new(),
             markers: BTreeMap::new(),
+            live_markers: BTreeMap::new(),
             players: BTreeMap::new(),
             export_times: VecDeque::new(),
+            http_times: VecDeque::new(),
             total_tile_marks: 0,
             total_dirty_flushes: 0,
             total_tile_exports: 0,
             rejected_exports: 0,
+            http_requests: 0,
+            http_rejected: 0,
             revision: 0,
         }
     }
+}
+
+struct HttpRuntime {
+    stop: Arc<AtomicBool>,
+    join: Option<JoinHandle<()>>,
+    addr: SocketAddr,
 }
 
 pub struct WebmapService {
@@ -466,6 +714,20 @@ pub struct WebmapService {
     data_dir: Mutex<Option<PathBuf>>,
     write_lock: Arc<Mutex<()>>,
     last_written_revision: Arc<Mutex<u64>>,
+    http_runtime: Mutex<Option<HttpRuntime>>,
+}
+
+impl Drop for WebmapService {
+    fn drop(&mut self) {
+        if let Ok(runtime) = self.http_runtime.get_mut()
+            && let Some(runtime) = runtime.take()
+        {
+            runtime.stop.store(true, Ordering::Relaxed);
+            if let Some(join) = runtime.join {
+                let _ = join.join();
+            }
+        }
+    }
 }
 
 impl Default for WebmapService {
@@ -482,6 +744,7 @@ impl WebmapService {
             data_dir: Mutex::new(None),
             write_lock: Arc::new(Mutex::new(())),
             last_written_revision: Arc::new(Mutex::new(0)),
+            http_runtime: Mutex::new(None),
         }
     }
 
@@ -532,6 +795,17 @@ impl WebmapService {
                         .tiles
                         .iter()
                         .map(|(&(tile_x, tile_z), tile)| StoredTile {
+                            tile_x,
+                            tile_z,
+                            version: tile.version,
+                            dirty: tile.dirty,
+                        })
+                        .collect(),
+                    zoom_tiles: index
+                        .zoom_tiles
+                        .iter()
+                        .map(|(&(zoom, tile_x, tile_z), tile)| StoredZoomTile {
+                            zoom,
                             tile_x,
                             tile_z,
                             version: tile.version,
@@ -593,6 +867,7 @@ impl WebmapService {
             if !valid_text(&world.name, MAX_WORLD_NAME)
                 || !valid_text(&world.dimension, MAX_DIMENSION_LEN)
                 || world.tiles.len() > MAX_TILES_PER_WORLD
+                || world.zoom_tiles.len() > MAX_TILES_PER_WORLD * 2
             {
                 return Err("invalid persisted world".to_owned());
             }
@@ -621,12 +896,34 @@ impl WebmapService {
                     });
                 }
             }
+            let mut zoom_tiles = BTreeMap::new();
+            for tile in world.zoom_tiles {
+                if tile.zoom > MAX_ZOOM_LEVEL
+                    || tile.tile_x.abs() > MAX_TILE_COORD
+                    || tile.tile_z.abs() > MAX_TILE_COORD
+                {
+                    return Err("invalid persisted zoom tile".to_owned());
+                }
+                if zoom_tiles
+                    .insert(
+                        (tile.zoom, tile.tile_x, tile.tile_z),
+                        TileRecord {
+                            version: tile.version,
+                            dirty: tile.dirty,
+                        },
+                    )
+                    .is_some()
+                {
+                    return Err("duplicate persisted zoom tile".to_owned());
+                }
+            }
             worlds.insert(
                 world.name,
                 WorldIndex {
                     dimension: world.dimension,
                     projection: world.projection,
                     tiles,
+                    zoom_tiles,
                 },
             );
         }
@@ -654,16 +951,55 @@ impl WebmapService {
                 },
             );
         }
+        let journal_entries = read_dirty_journal_entries(&dir)?;
         let mut state = self.lock();
         state.worlds = worlds;
         state.dirty = dirty;
         state.markers = markers;
+        state.live_markers.clear();
         state.players.clear();
         state.export_times.clear();
+        state.http_times.clear();
         state.total_tile_marks = stored.total_tile_marks;
         state.total_dirty_flushes = stored.total_dirty_flushes;
         state.total_tile_exports = stored.total_tile_exports;
         state.rejected_exports = stored.rejected_exports;
+        for entry in journal_entries {
+            let Some(index) = state.worlds.get_mut(&entry.world) else {
+                continue;
+            };
+            let record = index
+                .tiles
+                .entry((entry.tile_x, entry.tile_z))
+                .or_insert(TileRecord {
+                    version: entry.version,
+                    dirty: true,
+                });
+            record.version = record.version.max(entry.version);
+            record.dirty = true;
+            let mut zoom_x = entry.tile_x;
+            let mut zoom_z = entry.tile_z;
+            for level in (0..BASE_ZOOM_LEVEL).rev() {
+                zoom_x = zoom_x.div_euclid(2);
+                zoom_z = zoom_z.div_euclid(2);
+                let parent =
+                    index
+                        .zoom_tiles
+                        .entry((level, zoom_x, zoom_z))
+                        .or_insert(TileRecord {
+                            version: entry.version,
+                            dirty: true,
+                        });
+                parent.version = parent.version.max(entry.version);
+                parent.dirty = true;
+            }
+            state.dirty.insert(DirtyTile {
+                world: entry.world,
+                tile_x: entry.tile_x,
+                tile_z: entry.tile_z,
+            });
+        }
+        recompute_zoom_dirty(&mut state);
         state.revision = state.revision.saturating_add(1);
         Ok(true)
     }
@@ -737,6 +1073,7 @@ impl WebmapService {
                 dimension: dimension.to_owned(),
                 projection,
                 tiles: BTreeMap::new(),
+                zoom_tiles: BTreeMap::new(),
             });
         index.dimension = dimension.to_owned();
         index.projection = projection;
@@ -774,6 +1111,7 @@ impl WebmapService {
                 dimension: dimension.to_owned(),
                 projection,
                 tiles: BTreeMap::new(),
+                zoom_tiles: BTreeMap::new(),
             });
         index.dimension = dimension.to_owned();
         index.projection = projection;
@@ -788,6 +1126,21 @@ impl WebmapService {
         record.version = record.version.saturating_add(1);
         record.dirty = true;
         let version = record.version;
+        let mut zoom_x = tile_x;
+        let mut zoom_z = tile_z;
+        for level in (0..BASE_ZOOM_LEVEL).rev() {
+            zoom_x = zoom_x.div_euclid(2);
+            zoom_z = zoom_z.div_euclid(2);
+            let parent = index
+                .zoom_tiles
+                .entry((level, zoom_x, zoom_z))
+                .or_insert(TileRecord {
+                    version: 0,
+                    dirty: false,
+                });
+            parent.version = parent.version.saturating_add(1);
+            parent.dirty = true;
+        }
         let dimension_out = index.dimension.clone();
         let projection_out = index.projection;
         state.dirty.insert(DirtyTile {
@@ -890,6 +1243,7 @@ impl WebmapService {
         let Some((_dimension, projection)) = self.world_export_meta(world) else {
             return Err(WebmapError::InvalidWorld);
         };
+        let palette = Palette::from_projection(projection);
         let Some(dir) = self
             .data_dir
             .lock()
@@ -913,7 +1267,7 @@ impl WebmapService {
                     let bz = min_block_z.saturating_add((py * step) as i32);
                     let y = level.highest_block_y(bx, bz);
                     let block = level.get_block(BlockPos::new(bx, y, bz));
-                    pixels.push(block_color(&block));
+                    pixels.push(block_color_for_palette(&block, palette));
                 }
             }
         });
@@ -928,6 +1282,7 @@ impl WebmapService {
             min_block_z,
             resolution,
             projection,
+            palette,
             pixels,
         };
         let bytes = encode_tile(&snapshot, config.max_tile_bytes)?;
@@ -949,6 +1304,7 @@ impl WebmapService {
                 tile_x,
                 tile_z,
                 resolution,
+                palette,
                 path: path_text,
                 bytes: byte_len,
             },
@@ -1030,6 +1386,7 @@ impl WebmapService {
             }
         }
         state.dirty.clear();
+        recompute_zoom_dirty(&mut state);
         state.total_dirty_flushes = state
             .total_dirty_flushes
             .saturating_add(flushed.len() as u64);
@@ -1041,6 +1398,121 @@ impl WebmapService {
             self.persist_state_async();
         }
         flushed
+    }
+
+    /// Flushes dirty tiles to the append-only JSONL dirty journal off the tick thread.
+    pub fn flush_dirty_off_tick(&self, _now_ms: u64) -> Result<DirtyFlushJob, WebmapError> {
+        let Some(dir) = self
+            .data_dir
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+        else {
+            return Err(WebmapError::JournalFailed);
+        };
+        let entries = {
+            let mut state = self.lock();
+            let flushed: Vec<DirtyTile> = state.dirty.iter().cloned().collect();
+            let mut entries = Vec::with_capacity(flushed.len());
+            for tile in &flushed {
+                let version = state
+                    .worlds
+                    .get(&tile.world)
+                    .and_then(|index| index.tiles.get(&(tile.tile_x, tile.tile_z)))
+                    .map(|record| record.version)
+                    .unwrap_or(0);
+                entries.push(DirtyJournalEntry {
+                    world: tile.world.clone(),
+                    tile_x: tile.tile_x,
+                    tile_z: tile.tile_z,
+                    version,
+                });
+                if let Some(index) = state.worlds.get_mut(&tile.world)
+                    && let Some(record) = index.tiles.get_mut(&(tile.tile_x, tile.tile_z))
+                {
+                    record.dirty = false;
+                }
+            }
+            state.dirty.clear();
+            recompute_zoom_dirty(&mut state);
+            state.total_dirty_flushes = state
+                .total_dirty_flushes
+                .saturating_add(flushed.len() as u64);
+            if !flushed.is_empty() {
+                state.revision = state.revision.saturating_add(1);
+            }
+            (flushed, entries)
+        };
+        let (flushed, entries) = entries;
+        if !flushed.is_empty() {
+            self.persist_state_async();
+        }
+        let join = std::thread::spawn(move || {
+            if entries.is_empty() {
+                return Ok(0);
+            }
+            append_dirty_journal(&dir, &entries)?;
+            Ok(entries.len())
+        });
+        Ok(DirtyFlushJob { join, flushed })
+    }
+
+    #[must_use]
+    pub fn zoom_tile(
+        &self,
+        world: &str,
+        zoom: u8,
+        tile_x: i32,
+        tile_z: i32,
+    ) -> Option<ZoomTileView> {
+        let state = self.lock();
+        let index = state.worlds.get(world)?;
+        if zoom > MAX_ZOOM_LEVEL {
+            return None;
+        }
+        if zoom == BASE_ZOOM_LEVEL {
+            let record = index.tiles.get(&(tile_x, tile_z))?;
+            return Some(zoom_tile_view(world, zoom, tile_x, tile_z, record));
+        }
+        let record = index.zoom_tiles.get(&(zoom, tile_x, tile_z))?;
+        Some(zoom_tile_view(world, zoom, tile_x, tile_z, record))
+    }
+
+    #[must_use]
+    pub fn zoom_tiles(&self, world: &str, zoom: u8) -> Vec<ZoomTileView> {
+        let state = self.lock();
+        let Some(index) = state.worlds.get(world) else {
+            return Vec::new();
+        };
+        if zoom > MAX_ZOOM_LEVEL {
+            return Vec::new();
+        }
+        if zoom == BASE_ZOOM_LEVEL {
+            return index
+                .tiles
+                .iter()
+                .map(|(&(tile_x, tile_z), record)| {
+                    zoom_tile_view(world, zoom, tile_x, tile_z, record)
+                })
+                .collect();
+        }
+        index
+            .zoom_tiles
+            .iter()
+            .filter(|((level, _, _), _)| *level == zoom)
+            .map(|(&(level, tile_x, tile_z), record)| {
+                zoom_tile_view(world, level, tile_x, tile_z, record)
+            })
+            .collect()
+    }
+
+    #[must_use]
+    pub fn zoom_pyramid(&self, world: &str) -> Vec<ZoomTileView> {
+        let mut tiles = Vec::new();
+        for zoom in 0..=MAX_ZOOM_LEVEL {
+            tiles.extend(self.zoom_tiles(world, zoom));
+        }
+        tiles
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1115,6 +1587,155 @@ impl WebmapService {
     #[must_use]
     pub fn markers_in_world(&self, world: &str) -> Vec<MarkerView> {
         self.markers()
+            .into_iter()
+            .filter(|marker| marker.world == world)
+            .collect()
+    }
+
+    fn live_marker_view(source: LiveMarkerKind, id: &str, record: &MarkerRecord) -> LiveMarker {
+        LiveMarker {
+            source,
+            id: id.to_owned(),
+            world: record.world.clone(),
+            x: record.x,
+            y: record.y,
+            z: record.z,
+            label: record.label.clone(),
+        }
+    }
+
+    fn validate_live_input(input: &LiveMarkerInput) -> Result<(), WebmapError> {
+        if !valid_name(&input.id) || input.id.len() > MAX_LIVE_ID {
+            return Err(WebmapError::InvalidName);
+        }
+        if !valid_text(&input.world, MAX_WORLD_NAME) {
+            return Err(WebmapError::InvalidWorld);
+        }
+        if !valid_coords(input.x, input.y, input.z) {
+            return Err(WebmapError::InvalidCoords);
+        }
+        if !valid_text(&input.label, MAX_LABEL_LEN) {
+            return Err(WebmapError::InvalidLabel);
+        }
+        Ok(())
+    }
+
+    /// Replaces every live marker published by an external integration source.
+    pub fn set_live_markers(
+        &self,
+        source: LiveMarkerKind,
+        markers: Vec<LiveMarkerInput>,
+    ) -> Result<usize, WebmapError> {
+        if source == LiveMarkerKind::Players {
+            return Err(WebmapError::InvalidKind);
+        }
+        let mut validated = Vec::with_capacity(markers.len());
+        for input in markers {
+            Self::validate_live_input(&input)?;
+            validated.push(input);
+        }
+        let mut state = self.lock();
+        let existing_other = state
+            .live_markers
+            .keys()
+            .filter(|(kind, _)| *kind != source)
+            .count();
+        if existing_other + validated.len() > MAX_LIVE_MARKERS {
+            return Err(WebmapError::MarkerLimitReached);
+        }
+        state.live_markers.retain(|(kind, _), _| *kind != source);
+        let kind = match source {
+            LiveMarkerKind::WorldGuard | LiveMarkerKind::Claims => MarkerKind::Claim,
+            LiveMarkerKind::Homes | LiveMarkerKind::Warps => MarkerKind::Warp,
+            LiveMarkerKind::Players => MarkerKind::Custom,
+        };
+        for input in &validated {
+            state.live_markers.insert(
+                (source, input.id.clone()),
+                MarkerRecord {
+                    kind,
+                    world: input.world.clone(),
+                    x: input.x,
+                    y: input.y,
+                    z: input.z,
+                    label: input.label.clone(),
+                },
+            );
+        }
+        state.revision = state.revision.saturating_add(1);
+        Ok(validated.len())
+    }
+
+    pub fn upsert_live_marker(
+        &self,
+        source: LiveMarkerKind,
+        input: LiveMarkerInput,
+    ) -> Result<LiveMarker, WebmapError> {
+        if source == LiveMarkerKind::Players {
+            return Err(WebmapError::InvalidKind);
+        }
+        Self::validate_live_input(&input)?;
+        let mut state = self.lock();
+        let key = (source, input.id.clone());
+        if !state.live_markers.contains_key(&key) && state.live_markers.len() >= MAX_LIVE_MARKERS {
+            return Err(WebmapError::MarkerLimitReached);
+        }
+        let kind = match source {
+            LiveMarkerKind::WorldGuard | LiveMarkerKind::Claims => MarkerKind::Claim,
+            LiveMarkerKind::Homes | LiveMarkerKind::Warps => MarkerKind::Warp,
+            LiveMarkerKind::Players => MarkerKind::Custom,
+        };
+        let record = MarkerRecord {
+            kind,
+            world: input.world.clone(),
+            x: input.x,
+            y: input.y,
+            z: input.z,
+            label: input.label.clone(),
+        };
+        let view = Self::live_marker_view(source, &input.id, &record);
+        state.live_markers.insert(key, record);
+        state.revision = state.revision.saturating_add(1);
+        Ok(view)
+    }
+
+    pub fn clear_live_markers(&self, source: LiveMarkerKind) {
+        let mut state = self.lock();
+        let before = state.live_markers.len();
+        state.live_markers.retain(|(kind, _), _| *kind != source);
+        if state.live_markers.len() != before {
+            state.revision = state.revision.saturating_add(1);
+        }
+    }
+
+    #[must_use]
+    pub fn live_markers(&self) -> Vec<LiveMarker> {
+        let state = self.lock();
+        let mut markers: Vec<LiveMarker> = state
+            .live_markers
+            .iter()
+            .map(|((source, id), record)| Self::live_marker_view(*source, id, record))
+            .collect();
+        for (player_id, pin) in &state.players {
+            if pin.vanish || pin.hidden {
+                continue;
+            }
+            markers.push(LiveMarker {
+                source: LiveMarkerKind::Players,
+                id: format!("player_{}", player_id.0),
+                world: pin.world.clone(),
+                x: pin.x,
+                y: pin.y,
+                z: pin.z,
+                label: pin.name.clone(),
+            });
+        }
+        markers
+    }
+
+    #[must_use]
+    pub fn live_markers_in_world(&self, world: &str) -> Vec<LiveMarker> {
+        self.live_markers()
             .into_iter()
             .filter(|marker| marker.world == world)
             .collect()
@@ -1237,6 +1858,11 @@ impl WebmapService {
     pub fn panel_snapshot(&self) -> WebmapPanelSnapshot {
         let state = self.lock();
         let tiles: usize = state.worlds.values().map(|index| index.tiles.len()).sum();
+        let zoom_tiles: usize = state
+            .worlds
+            .values()
+            .map(|index| index.zoom_tiles.len())
+            .sum();
         let players_total = state.players.len();
         let players_visible = state
             .players
@@ -1247,14 +1873,18 @@ impl WebmapService {
             plugin: PLUGIN_NAME.to_owned(),
             worlds: state.worlds.len(),
             tiles,
+            zoom_tiles,
             dirty_tiles: state.dirty.len(),
             markers: state.markers.len(),
+            live_markers: state.live_markers.len() + players_visible,
             players_total,
             players_visible,
             total_tile_marks: state.total_tile_marks,
             total_dirty_flushes: state.total_dirty_flushes,
             total_tile_exports: state.total_tile_exports,
             rejected_exports: state.rejected_exports,
+            http_requests: state.http_requests,
+            http_rejected: state.http_rejected,
             revision: state.revision,
         }
     }
@@ -1273,8 +1903,15 @@ impl WebmapService {
                 snapshot.worlds, snapshot.tiles, snapshot.dirty_tiles
             ),
             format!(
-                "overlay: markers={} players={} visible={}",
-                snapshot.markers, snapshot.players_total, snapshot.players_visible
+                "overlay: markers={} live={} players={} visible={}",
+                snapshot.markers,
+                snapshot.live_markers,
+                snapshot.players_total,
+                snapshot.players_visible
+            ),
+            format!(
+                "http: requests={} rejected={}",
+                snapshot.http_requests, snapshot.http_rejected
             ),
         ];
         PanelDescriptor::new(PLUGIN_NAME, Component::text("Sunrise Webmap"))
@@ -1289,6 +1926,617 @@ impl WebmapService {
                 PanelWidget::log(lines),
             ])
     }
+
+    fn begin_http_request(&self, now_ms: u64) -> Result<WebmapConfig, HttpResponse> {
+        let config = self.config();
+        let mut state = self.lock();
+        state.http_requests = state.http_requests.saturating_add(1);
+        let window_start = now_ms.saturating_sub(60_000);
+        while state
+            .http_times
+            .front()
+            .is_some_and(|timestamp| *timestamp < window_start)
+        {
+            state.http_times.pop_front();
+        }
+        if state.http_times.len() >= config.http_rate_limit_per_minute {
+            state.http_rejected = state.http_rejected.saturating_add(1);
+            state.revision = state.revision.saturating_add(1);
+            drop(state);
+            return Err(http_response(
+                &config,
+                429,
+                "application/json",
+                b"{\"error\":\"rate_limited\"}".to_vec(),
+                vec![("Retry-After".to_owned(), "60".to_owned())],
+            ));
+        }
+        state.http_times.push_back(now_ms);
+        drop(state);
+        Ok(config)
+    }
+
+    /// Handles one bounded, read-only HTTP API request without blocking the tick thread.
+    #[must_use]
+    pub fn handle_http_request(
+        &self,
+        method: &str,
+        target: &str,
+        headers: &[(String, String)],
+        now_ms: u64,
+    ) -> HttpResponse {
+        let config = match self.begin_http_request(now_ms) {
+            Ok(config) => config,
+            Err(response) => return response,
+        };
+        let method = method.trim().to_ascii_uppercase();
+        if method == "OPTIONS" {
+            return http_response(
+                &config,
+                204,
+                "text/plain; charset=utf-8",
+                Vec::new(),
+                vec![("Access-Control-Max-Age".to_owned(), "600".to_owned())],
+            );
+        }
+        if method != "GET" && method != "HEAD" {
+            return http_response(
+                &config,
+                405,
+                "application/json",
+                b"{\"error\":\"method_not_allowed\"}".to_vec(),
+                vec![("Allow".to_owned(), "GET, HEAD, OPTIONS".to_owned())],
+            );
+        }
+        if target.len() > MAX_HTTP_REQUEST_BYTES {
+            return http_response(
+                &config,
+                414,
+                "application/json",
+                b"{\"error\":\"target_too_long\"}".to_vec(),
+                Vec::new(),
+            );
+        }
+        let (raw_path, raw_query) = match target.split_once('?') {
+            Some((path, query)) => (path, Some(query)),
+            None => (target, None),
+        };
+        if raw_query.is_some_and(|query| query.len() > MAX_HTTP_QUERY_LEN) {
+            return http_response(
+                &config,
+                414,
+                "application/json",
+                b"{\"error\":\"query_too_long\"}".to_vec(),
+                Vec::new(),
+            );
+        }
+        let Some(path) = percent_decode(raw_path, 1024, false) else {
+            return http_response(
+                &config,
+                400,
+                "application/json",
+                b"{\"error\":\"invalid_path\"}".to_vec(),
+                Vec::new(),
+            );
+        };
+        if !path.starts_with('/') || path.contains('\\') || path.contains('\0') {
+            return http_response(
+                &config,
+                400,
+                "application/json",
+                b"{\"error\":\"invalid_path\"}".to_vec(),
+                Vec::new(),
+            );
+        }
+        let segments: Vec<&str> = path.split('/').skip(1).collect();
+        if segments
+            .iter()
+            .any(|segment| *segment == ".." || *segment == ".")
+        {
+            return http_response(
+                &config,
+                400,
+                "application/json",
+                b"{\"error\":\"invalid_path\"}".to_vec(),
+                Vec::new(),
+            );
+        }
+        if !self.http_authorized(&config, headers, raw_query) {
+            return http_response(
+                &config,
+                401,
+                "application/json",
+                b"{\"error\":\"unauthorized\"}".to_vec(),
+                vec![(
+                    "WWW-Authenticate".to_owned(),
+                    "Bearer realm=\"sunrise-webmap\"".to_owned(),
+                )],
+            );
+        }
+        let limit = parse_limit(raw_query, 200, 1_000);
+        match segments.as_slice() {
+            [] => http_json_response(
+                &config,
+                200,
+                &serde_json::json!({
+                    "plugin": PLUGIN_NAME,
+                    "read_only": true,
+                    "endpoints": [
+                        "/healthz",
+                        "/api/v1/status",
+                        "/api/v1/worlds",
+                        "/api/v1/markers",
+                        "/api/v1/players",
+                        "/api/v1/live",
+                        "/api/v1/worlds/{world}/tiles/{zoom}",
+                        "/api/v1/worlds/{world}/tiles/{zoom}/{x}/{z}",
+                        "/api/v1/tiles/{world}/{tile_x}/{tile_z}"
+                    ]
+                }),
+            ),
+            ["healthz"] => http_json_response(
+                &config,
+                200,
+                &serde_json::json!({"status": "ok", "plugin": PLUGIN_NAME}),
+            ),
+            ["api", "v1", "status"] => http_json_response(&config, 200, &self.panel_snapshot()),
+            ["api", "v1", "worlds"] => {
+                let worlds = {
+                    let state = self.lock();
+                    state
+                        .worlds
+                        .iter()
+                        .map(|(name, index)| {
+                            serde_json::json!({
+                                "name": name,
+                                "dimension": index.dimension,
+                                "projection": index.projection.as_str(),
+                                "tiles": index.tiles.len(),
+                                "zoom_tiles": index.zoom_tiles.len(),
+                            })
+                        })
+                        .collect::<Vec<_>>()
+                };
+                http_json_response(&config, 200, &serde_json::json!({"worlds": worlds}))
+            }
+            ["api", "v1", "markers"] => {
+                let world_filter = query_value(raw_query, "world");
+                let markers: Vec<MarkerView> = self
+                    .markers()
+                    .into_iter()
+                    .filter(|marker| {
+                        world_filter
+                            .as_deref()
+                            .is_none_or(|world| marker.world == world)
+                    })
+                    .take(limit)
+                    .collect();
+                http_json_response(&config, 200, &serde_json::json!({"markers": markers}))
+            }
+            ["api", "v1", "players"] => http_json_response(
+                &config,
+                200,
+                &serde_json::json!({"players": self.visible_players()}),
+            ),
+            ["api", "v1", "live"] => http_json_response(
+                &config,
+                200,
+                &serde_json::json!({"live": self.live_markers()}),
+            ),
+            ["api", "v1", "worlds", world, "markers"] => {
+                let Some(world) = valid_route_world(world) else {
+                    return http_error(&config, 400, "invalid_world");
+                };
+                let markers: Vec<MarkerView> = self
+                    .markers_in_world(world)
+                    .into_iter()
+                    .take(limit)
+                    .collect();
+                http_json_response(&config, 200, &serde_json::json!({"markers": markers}))
+            }
+            ["api", "v1", "worlds", world, "tiles", zoom] => {
+                let Some(world) = valid_route_world(world) else {
+                    return http_error(&config, 400, "invalid_world");
+                };
+                let Ok(zoom) = zoom.parse::<u8>() else {
+                    return http_error(&config, 400, "invalid_zoom");
+                };
+                if zoom > MAX_ZOOM_LEVEL {
+                    return http_error(&config, 400, "invalid_zoom");
+                }
+                let tiles: Vec<ZoomTileView> = self
+                    .zoom_tiles(world, zoom)
+                    .into_iter()
+                    .take(limit)
+                    .collect();
+                http_json_response(
+                    &config,
+                    200,
+                    &serde_json::json!({"world": world, "zoom": zoom, "tiles": tiles}),
+                )
+            }
+            ["api", "v1", "worlds", world, "tiles", zoom, x, z] => {
+                let Some(world) = valid_route_world(world) else {
+                    return http_error(&config, 400, "invalid_world");
+                };
+                let (Ok(zoom), Ok(tile_x), Ok(tile_z)) =
+                    (zoom.parse::<u8>(), x.parse::<i32>(), z.parse::<i32>())
+                else {
+                    return http_error(&config, 400, "invalid_tile");
+                };
+                if zoom > MAX_ZOOM_LEVEL
+                    || tile_x.abs() > MAX_TILE_COORD
+                    || tile_z.abs() > MAX_TILE_COORD
+                {
+                    return http_error(&config, 400, "invalid_tile");
+                }
+                match self.zoom_tile(world, zoom, tile_x, tile_z) {
+                    Some(tile) => http_json_response(&config, 200, &tile),
+                    None => http_error(&config, 404, "tile_not_found"),
+                }
+            }
+            ["api", "v1", "tiles", world, x, z] => {
+                let Some(world) = valid_route_world(world) else {
+                    return http_error(&config, 400, "invalid_world");
+                };
+                let (Ok(tile_x), Ok(tile_z)) = (x.parse::<i32>(), z.parse::<i32>()) else {
+                    return http_error(&config, 400, "invalid_tile");
+                };
+                if tile_x.abs() > MAX_TILE_COORD || tile_z.abs() > MAX_TILE_COORD {
+                    return http_error(&config, 400, "invalid_tile");
+                }
+                match self.read_exported_tile(world, tile_x, tile_z, &config) {
+                    Ok(body) => http_response(&config, 200, "application/json", body, Vec::new()),
+                    Err(status) => http_error(&config, status, "tile_file_unavailable"),
+                }
+            }
+            _ => http_error(&config, 404, "not_found"),
+        }
+    }
+
+    fn http_authorized(
+        &self,
+        config: &WebmapConfig,
+        headers: &[(String, String)],
+        raw_query: Option<&str>,
+    ) -> bool {
+        if config.http_auth_token.is_empty() {
+            return true;
+        }
+        let expected = config.http_auth_token.as_bytes();
+        for (name, value) in headers {
+            if name.eq_ignore_ascii_case("authorization") {
+                let trimmed = value.trim();
+                if let Some(token) = trimmed
+                    .strip_prefix("Bearer ")
+                    .or_else(|| trimmed.strip_prefix("bearer "))
+                    && constant_time_eq(token.as_bytes(), expected)
+                {
+                    return true;
+                }
+            }
+            if name.eq_ignore_ascii_case("x-webmap-token")
+                && constant_time_eq(value.trim().as_bytes(), expected)
+            {
+                return true;
+            }
+        }
+        query_value(raw_query, "token")
+            .is_some_and(|token| constant_time_eq(token.as_bytes(), expected))
+    }
+
+    fn read_exported_tile(
+        &self,
+        world: &str,
+        tile_x: i32,
+        tile_z: i32,
+        config: &WebmapConfig,
+    ) -> Result<Vec<u8>, u16> {
+        let dir = self
+            .data_dir
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .ok_or(404u16)?;
+        let relative = tile_relative_path(world, tile_x, tile_z);
+        let path = confined_read_path(&dir, &relative).map_err(|_| 404u16)?;
+        let metadata = std::fs::metadata(&path).map_err(|_| 404u16)?;
+        if !metadata.is_file() || metadata.len() > config.http_max_response_bytes as u64 {
+            return Err(413);
+        }
+        std::fs::read(&path).map_err(|_| 404u16)
+    }
+
+    /// Starts the read-only HTTP JSON endpoint on the configured bind address.
+    pub fn start_http(service: &Arc<Self>) -> Result<SocketAddr, WebmapError> {
+        let bind = service.config().http_bind;
+        Self::start_http_on(service, &bind)
+    }
+
+    /// Starts the endpoint on an explicit bind address (tests use `127.0.0.1:0`).
+    pub fn start_http_on(service: &Arc<Self>, bind: &str) -> Result<SocketAddr, WebmapError> {
+        service.stop_http();
+        let listener = TcpListener::bind(bind).map_err(|_| WebmapError::HttpFailed)?;
+        listener
+            .set_nonblocking(true)
+            .map_err(|_| WebmapError::HttpFailed)?;
+        let addr = listener.local_addr().map_err(|_| WebmapError::HttpFailed)?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_thread = Arc::clone(&stop);
+        let weak_service = Arc::downgrade(service);
+        let join = std::thread::spawn(move || {
+            while !stop_thread.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((stream, _peer)) => {
+                        if let Some(service) = weak_service.upgrade() {
+                            handle_http_connection(&service, stream);
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        let mut runtime = service
+            .http_runtime
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *runtime = Some(HttpRuntime {
+            stop,
+            join: Some(join),
+            addr,
+        });
+        Ok(addr)
+    }
+
+    pub fn stop_http(&self) {
+        let runtime = self
+            .http_runtime
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(mut runtime) = runtime {
+            runtime.stop.store(true, Ordering::Relaxed);
+            if let Some(join) = runtime.join.take() {
+                let _ = join.join();
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn http_addr(&self) -> Option<SocketAddr> {
+        self.http_runtime
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .map(|runtime| runtime.addr)
+    }
+}
+
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (a, b) in left.iter().zip(right.iter()) {
+        diff |= a ^ b;
+    }
+    diff == 0
+}
+
+fn http_error(config: &WebmapConfig, status: u16, code: &str) -> HttpResponse {
+    let body = serde_json::to_vec(&serde_json::json!({"error": code}))
+        .unwrap_or_else(|_| b"{\"error\":\"internal\"}".to_vec());
+    http_response(config, status, "application/json", body, Vec::new())
+}
+
+fn http_json_response<T: Serialize>(config: &WebmapConfig, status: u16, value: &T) -> HttpResponse {
+    let body = serde_json::to_vec(value)
+        .unwrap_or_else(|_| b"{\"error\":\"serialization_failed\"}".to_vec());
+    http_response(config, status, "application/json", body, Vec::new())
+}
+
+fn http_response(
+    config: &WebmapConfig,
+    status: u16,
+    content_type: &str,
+    mut body: Vec<u8>,
+    extra: Vec<(String, String)>,
+) -> HttpResponse {
+    if body.len() > config.http_max_response_bytes && status < 400 {
+        body = b"{\"error\":\"response_too_large\"}".to_vec();
+        return http_response(config, 413, "application/json", body, Vec::new());
+    }
+    let mut headers = vec![
+        (
+            "Access-Control-Allow-Origin".to_owned(),
+            config.http_cors_origin.clone(),
+        ),
+        ("Vary".to_owned(), "Origin".to_owned()),
+        (
+            "Access-Control-Allow-Methods".to_owned(),
+            "GET, HEAD, OPTIONS".to_owned(),
+        ),
+        (
+            "Access-Control-Allow-Headers".to_owned(),
+            "Authorization, Content-Type, X-Webmap-Token".to_owned(),
+        ),
+        ("X-Content-Type-Options".to_owned(), "nosniff".to_owned()),
+        ("Cache-Control".to_owned(), "no-store".to_owned()),
+        ("Content-Type".to_owned(), content_type.to_owned()),
+        ("Content-Length".to_owned(), body.len().to_string()),
+    ];
+    headers.extend(extra);
+    HttpResponse {
+        status,
+        headers,
+        body,
+    }
+}
+
+fn percent_decode(raw: &str, max_len: usize, plus_as_space: bool) -> Option<String> {
+    if raw.len() > max_len {
+        return None;
+    }
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'%' => {
+                if index + 2 >= bytes.len() {
+                    return None;
+                }
+                let high = hex_value(bytes[index + 1])?;
+                let low = hex_value(bytes[index + 2])?;
+                out.push((high << 4) | low);
+                index += 3;
+            }
+            b'+' if plus_as_space => {
+                out.push(b' ');
+                index += 1;
+            }
+            byte => {
+                out.push(byte);
+                index += 1;
+            }
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn query_value(raw_query: Option<&str>, key: &str) -> Option<String> {
+    let query = raw_query?;
+    for pair in query.split('&') {
+        let (raw_key, raw_value) = pair.split_once('=').unwrap_or((pair, ""));
+        let decoded_key = percent_decode(raw_key, MAX_HTTP_QUERY_LEN, true)?;
+        if decoded_key == key {
+            return percent_decode(raw_value, MAX_HTTP_QUERY_LEN, true);
+        }
+    }
+    None
+}
+
+fn parse_limit(raw_query: Option<&str>, default: usize, max: usize) -> usize {
+    query_value(raw_query, "limit")
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(default)
+        .clamp(1, max)
+}
+
+fn valid_route_world(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_WORLD_NAME
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.chars().any(char::is_control)
+    {
+        return None;
+    }
+    Some(trimmed)
+}
+
+fn handle_http_connection(service: &WebmapService, mut stream: TcpStream) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    let mut buffer = Vec::new();
+    let mut chunk = [0u8; 1024];
+    let mut too_large = false;
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(read) => {
+                buffer.extend_from_slice(&chunk[..read]);
+                if buffer.len() > MAX_HTTP_REQUEST_BYTES {
+                    too_large = true;
+                    break;
+                }
+                if buffer.windows(4).any(|window| window == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            Err(_) => return,
+        }
+    }
+    let now_ms = current_millis();
+    let config = service.config();
+    let response = if too_large {
+        http_error(&config, 413, "request_too_large")
+    } else {
+        match parse_http_request(&buffer) {
+            Some((method, target, headers)) => {
+                service.handle_http_request(&method, &target, &headers, now_ms)
+            }
+            None => http_error(&config, 400, "malformed_request"),
+        }
+    };
+    let reason = match response.status {
+        200 => "OK",
+        204 => "No Content",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        413 => "Payload Too Large",
+        414 => "URI Too Long",
+        429 => "Too Many Requests",
+        _ => "Error",
+    };
+    let mut payload = Vec::new();
+    payload.extend_from_slice(format!("HTTP/1.1 {} {}\r\n", response.status, reason).as_bytes());
+    for (name, value) in &response.headers {
+        payload.extend_from_slice(format!("{name}: {value}\r\n").as_bytes());
+    }
+    payload.extend_from_slice(b"Connection: close\r\n\r\n");
+    let head_only = buffer.starts_with(b"HEAD ");
+    if !head_only {
+        payload.extend_from_slice(&response.body);
+    }
+    let _ = stream.write_all(&payload);
+    let _ = stream.flush();
+}
+
+type HttpHeaderList = Vec<(String, String)>;
+type ParsedHttpRequest = (String, String, HttpHeaderList);
+
+fn parse_http_request(buffer: &[u8]) -> Option<ParsedHttpRequest> {
+    let text = std::str::from_utf8(buffer).ok()?;
+    let header_block = text.split("\r\n\r\n").next()?;
+    let mut lines = header_block.split("\r\n");
+    let request_line = lines.next()?;
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next()?.to_owned();
+    let target = parts.next()?.to_owned();
+    let version = parts.next()?;
+    if !version.starts_with("HTTP/") || parts.next().is_some() {
+        return None;
+    }
+    let mut headers = Vec::new();
+    for line in lines {
+        if headers.len() >= MAX_HTTP_HEADER_COUNT {
+            return None;
+        }
+        let (name, value) = line.split_once(':')?;
+        if name.trim().is_empty() || name.len() > 64 || value.len() > 1024 {
+            return None;
+        }
+        headers.push((name.trim().to_owned(), value.trim().to_owned()));
+    }
+    Some((method, target, headers))
 }
 
 struct TileSnapshot {
@@ -1299,18 +2547,47 @@ struct TileSnapshot {
     min_block_z: i32,
     resolution: usize,
     projection: Projection,
+    palette: Palette,
     pixels: Vec<String>,
 }
 
-fn block_color(block: &BlockState) -> String {
+fn block_color_for_palette(block: &BlockState, palette: Palette) -> String {
+    let material = block.material.to_string();
+    let name = material
+        .split_once(':')
+        .map_or(material.as_str(), |(_, path)| path);
+    let known = match name {
+        "grass_block" | "moss_block" => Some((0x5a, 0x9e, 0x4b)),
+        "stone" | "cobblestone" | "andesite" => Some((0x88, 0x88, 0x88)),
+        "deepslate" => Some((0x4b, 0x4b, 0x4b)),
+        "dirt" | "coarse_dirt" | "podzol" => Some((0x79, 0x55, 0x3a)),
+        "sand" | "sandstone" => Some((0xd9, 0xcf, 0x8f)),
+        "water" => Some((0x3b, 0x6f, 0xb6)),
+        "lava" => Some((0xd9, 0x5b, 0x1e)),
+        "ice" | "packed_ice" | "blue_ice" => Some((0x9b, 0xd3, 0xf5)),
+        "snow_block" | "snow" => Some((0xf2, 0xf7, 0xfb)),
+        "oak_log" | "spruce_log" | "birch_log" => Some((0x8b, 0x6a, 0x43)),
+        "oak_leaves" | "spruce_leaves" | "birch_leaves" => Some((0x3d, 0x7a, 0x32)),
+        "netherrack" => Some((0x7a, 0x35, 0x35)),
+        "end_stone" => Some((0xd8, 0xd9, 0xa3)),
+        _ => None,
+    };
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in block.material.to_string().bytes() {
+    for byte in material.bytes() {
         hash ^= u64::from(byte);
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
-    let r = 64 + ((hash >> 16) & 0x7f) as u8;
-    let g = 64 + ((hash >> 8) & 0x7f) as u8;
-    let b = 64 + (hash & 0x7f) as u8;
+    let (mut r, mut g, mut b) = known.unwrap_or((
+        64 + ((hash >> 16) & 0x7f) as u8,
+        64 + ((hash >> 8) & 0x7f) as u8,
+        64 + (hash & 0x7f) as u8,
+    ));
+    if palette == Palette::Isometric {
+        let shade = 86u16 + ((hash >> 24) & 0x1f) as u16;
+        r = ((u16::from(r) * shade) / 100).min(255) as u8;
+        g = ((u16::from(g) * shade) / 100).min(255) as u8;
+        b = ((u16::from(b) * shade) / 100).min(255) as u8;
+    }
     format!("#{r:02x}{g:02x}{b:02x}")
 }
 
@@ -1324,6 +2601,7 @@ fn encode_tile(snapshot: &TileSnapshot, max_bytes: usize) -> Result<Vec<u8>, Web
         "min_block_z": snapshot.min_block_z,
         "resolution": snapshot.resolution,
         "projection": snapshot.projection.as_str(),
+        "palette": snapshot.palette.as_str(),
         "pixels": &snapshot.pixels,
     });
     let bytes = serde_json::to_vec(&value).map_err(|_| WebmapError::ExportFailed)?;
@@ -1343,6 +2621,128 @@ fn tile_relative_path(world: &str, tile_x: i32, tile_z: i32) -> PathBuf {
     PathBuf::from("tiles")
         .join(encoded)
         .join(format!("{tile_x}_{tile_z}.json"))
+}
+
+fn zoom_tile_view(
+    world: &str,
+    zoom: u8,
+    tile_x: i32,
+    tile_z: i32,
+    record: &TileRecord,
+) -> ZoomTileView {
+    let span = TILE_BLOCKS << (BASE_ZOOM_LEVEL - zoom.min(BASE_ZOOM_LEVEL));
+    let min_block_x = tile_x.saturating_mul(span);
+    let min_block_z = tile_z.saturating_mul(span);
+    ZoomTileView {
+        world: world.to_owned(),
+        zoom,
+        tile_x,
+        tile_z,
+        span_blocks: span,
+        min_block_x,
+        min_block_z,
+        max_block_x: min_block_x.saturating_add(span - 1),
+        max_block_z: min_block_z.saturating_add(span - 1),
+        version: record.version,
+        dirty: record.dirty,
+    }
+}
+
+fn recompute_zoom_dirty(state: &mut WebmapState) {
+    for index in state.worlds.values_mut() {
+        for record in index.zoom_tiles.values_mut() {
+            record.dirty = false;
+        }
+    }
+    let dirty: Vec<DirtyTile> = state.dirty.iter().cloned().collect();
+    for tile in dirty {
+        let Some(index) = state.worlds.get_mut(&tile.world) else {
+            continue;
+        };
+        let mut zoom_x = tile.tile_x;
+        let mut zoom_z = tile.tile_z;
+        for level in (0..BASE_ZOOM_LEVEL).rev() {
+            zoom_x = zoom_x.div_euclid(2);
+            zoom_z = zoom_z.div_euclid(2);
+            if let Some(record) = index.zoom_tiles.get_mut(&(level, zoom_x, zoom_z)) {
+                record.dirty = true;
+            }
+        }
+    }
+}
+
+fn read_dirty_journal_entries(dir: &Path) -> Result<Vec<DirtyJournalEntry>, String> {
+    let path = confined_read_path(dir, Path::new(DIRTY_JOURNAL_FILE))
+        .map_err(|err| format!("resolve dirty journal: {err}"))?;
+    let metadata = match std::fs::metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(err.to_string()),
+    };
+    if !metadata.is_file() || metadata.len() > MAX_DIRTY_JOURNAL_BYTES as u64 {
+        return Err("dirty journal exceeds configured byte cap".to_owned());
+    }
+    let raw = std::fs::read_to_string(&path).map_err(|err| err.to_string())?;
+    let mut entries = Vec::new();
+    for line in raw.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        if entries.len() >= MAX_DIRTY_JOURNAL_ENTRIES {
+            return Err("dirty journal entry cap exceeded".to_owned());
+        }
+        let Ok(entry) = serde_json::from_str::<DirtyJournalEntry>(line) else {
+            // A torn final line is expected after a crash; stop at the first corrupt record.
+            break;
+        };
+        if !valid_text(&entry.world, MAX_WORLD_NAME)
+            || entry.tile_x.abs() > MAX_TILE_COORD
+            || entry.tile_z.abs() > MAX_TILE_COORD
+        {
+            return Err("invalid dirty journal entry".to_owned());
+        }
+        entries.push(entry);
+    }
+    Ok(entries)
+}
+
+fn append_dirty_journal(dir: &Path, entries: &[DirtyJournalEntry]) -> Result<(), String> {
+    let path = confined_write_path(dir, Path::new(DIRTY_JOURNAL_FILE))
+        .map_err(|err| format!("resolve dirty journal: {err}"))?;
+    let metadata = match std::fs::metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return write_fresh_journal(&path, entries);
+        }
+        Err(err) => return Err(err.to_string()),
+    };
+    if !metadata.is_file() || metadata.len() > MAX_DIRTY_JOURNAL_BYTES as u64 {
+        return Err("dirty journal exceeds configured byte cap".to_owned());
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .map_err(|err| err.to_string())?;
+    let mut payload = Vec::new();
+    for entry in entries {
+        let line = serde_json::to_vec(entry).map_err(|err| err.to_string())?;
+        payload.extend_from_slice(&line);
+        payload.push(b'\n');
+    }
+    file.write_all(&payload).map_err(|err| err.to_string())?;
+    file.sync_data().map_err(|err| err.to_string())?;
+    Ok(())
+}
+
+fn write_fresh_journal(path: &Path, entries: &[DirtyJournalEntry]) -> Result<(), String> {
+    let mut payload = Vec::new();
+    for entry in entries {
+        let line = serde_json::to_vec(entry).map_err(|err| err.to_string())?;
+        payload.extend_from_slice(&line);
+        payload.push(b'\n');
+    }
+    atomic_write(path, &payload).map_err(|err| err.to_string())?;
+    Ok(())
 }
 
 fn update_player_pin(service: &WebmapService, server: &mut dyn ServerContext, player_id: PlayerId) {
@@ -1493,14 +2893,14 @@ fn refresh_players_from_server(service: &WebmapService, server: &mut dyn ServerC
 }
 
 fn handle_webmap_command(
-    service: &WebmapService,
+    service: &Arc<WebmapService>,
     ctx: &CommandContext<'_>,
     server: &mut dyn ServerContext,
     sink: &mut dyn sunrise_plugin_sdk::actor::MessageSink,
 ) -> CommandResult {
     let Some(sub) = ctx.args.first().map(String::as_str) else {
         let usage = format!(
-            "{WEBMAP_PREFIX} Usage: /webmap <status|markers|addmarker|delmarker|players|dirty|flush|export|exporttile|reload>"
+            "{WEBMAP_PREFIX} Usage: /webmap <status|markers|addmarker|delmarker|players|live|zoom|dirty|flush|export|exporttile|reload>"
         );
         sink.send_message(&usage);
         return CommandResult::Usage(usage);
@@ -1648,6 +3048,77 @@ fn handle_webmap_command(
             sink.send_message(&message);
             CommandResult::Ok(Some(message))
         }
+        "live" => {
+            let markers = match ctx.args.get(1).map(String::as_str) {
+                Some(source) => match LiveMarkerKind::from_name(source) {
+                    Some(kind) => service
+                        .live_markers()
+                        .into_iter()
+                        .filter(|marker| marker.source == kind)
+                        .collect(),
+                    None => {
+                        let message =
+                            format!("{WEBMAP_PREFIX} Unknown live marker source '{source}'.");
+                        sink.send_message(&message);
+                        return CommandResult::Error(message);
+                    }
+                },
+                None => service.live_markers(),
+            };
+            let message = if markers.is_empty() {
+                format!("{WEBMAP_PREFIX} No live markers.")
+            } else {
+                let lines: Vec<String> = markers
+                    .iter()
+                    .take(50)
+                    .map(|marker| {
+                        format!(
+                            "{}:{} @ {} ({:.1}, {:.1}, {:.1})",
+                            marker.source.as_str(),
+                            marker.id,
+                            marker.world,
+                            marker.x,
+                            marker.y,
+                            marker.z
+                        )
+                    })
+                    .collect();
+                format!("{WEBMAP_PREFIX} Live markers: {}", lines.join(", "))
+            };
+            sink.send_message(&message);
+            CommandResult::Ok(Some(message))
+        }
+        "zoom" => {
+            let Some(world) = ctx.args.get(1) else {
+                let usage = format!("{WEBMAP_PREFIX} Usage: /webmap zoom <world> [zoom]");
+                sink.send_message(&usage);
+                return CommandResult::Usage(usage);
+            };
+            let zoom = match ctx.args.get(2) {
+                Some(raw) => match raw.parse::<u8>() {
+                    Ok(value) if value <= MAX_ZOOM_LEVEL => Some(value),
+                    _ => {
+                        let message = format!(
+                            "{WEBMAP_PREFIX} Zoom level must be between 0 and {MAX_ZOOM_LEVEL}."
+                        );
+                        sink.send_message(&message);
+                        return CommandResult::Error(message);
+                    }
+                },
+                None => None,
+            };
+            let tiles = match zoom {
+                Some(level) => service.zoom_tiles(world, level),
+                None => service.zoom_pyramid(world),
+            };
+            let message = format!(
+                "{WEBMAP_PREFIX} Zoom tiles for {}: {} tile(s).",
+                world,
+                tiles.len()
+            );
+            sink.send_message(&message);
+            CommandResult::Ok(Some(message))
+        }
         "dirty" => {
             let dirty = service.dirty_tiles();
             let message = if dirty.is_empty() {
@@ -1704,12 +3175,22 @@ fn handle_webmap_command(
             let store = ScopedConfigStore::new(server.config(), PLUGIN_NAME);
             match service.reload_config(&store) {
                 Ok(config) => {
+                    let http_status = if config.http_enabled {
+                        match WebmapService::start_http(service) {
+                            Ok(addr) => format!("listening on {addr}"),
+                            Err(err) => format!("failed ({err})"),
+                        }
+                    } else {
+                        service.stop_http();
+                        "disabled".to_owned()
+                    };
                     let message = format!(
-                        "{WEBMAP_PREFIX} Reloaded {CONFIG_PATH} (export_enabled={}, resolution={}, max_tile_bytes={}, max_exports_per_minute={})",
+                        "{WEBMAP_PREFIX} Reloaded {CONFIG_PATH} (export_enabled={}, resolution={}, max_tile_bytes={}, max_exports_per_minute={}, http={})",
                         config.export_enabled,
                         config.tile_resolution,
                         config.max_tile_bytes,
-                        config.max_exports_per_minute
+                        config.max_exports_per_minute,
+                        http_status
                     );
                     sink.send_message(&message);
                     CommandResult::Ok(Some(message))
@@ -1771,12 +3252,22 @@ impl Plugin for SunriseWebmapPlugin {
             ctx.logger()
                 .warn(PLUGIN_NAME, &format!("failed to load state: {err}"));
         }
+        if self.service.config().http_enabled {
+            match WebmapService::start_http(&self.service) {
+                Ok(addr) => ctx
+                    .logger()
+                    .info(PLUGIN_NAME, &format!("http api listening on {addr}")),
+                Err(err) => ctx
+                    .logger()
+                    .warn(PLUGIN_NAME, &format!("failed to start http api: {err}")),
+            }
+        }
         let service = Arc::clone(&self.service);
         ctx.register_command(
             CommandSpec::new("webmap")
                 .alias("map")
                 .description("Manage web map tiles, markers and player pins")
-                .usage("/webmap <status|markers|addmarker|delmarker|players|dirty|flush|export|exporttile|reload>")
+                .usage("/webmap <status|markers|addmarker|delmarker|players|live|zoom|dirty|flush|export|exporttile|reload>")
                 .subcommand(CommandSpec::new("status").permission(ADMIN_PERMISSION))
                 .subcommand(CommandSpec::new("markers").permission(ADMIN_PERMISSION))
                 .subcommand(
@@ -1791,6 +3282,12 @@ impl Plugin for SunriseWebmapPlugin {
                 )
                 .subcommand(CommandSpec::new("delmarker").permission(ADMIN_PERMISSION).arg(ArgSpec::required("name")))
                 .subcommand(CommandSpec::new("players").permission(ADMIN_PERMISSION))
+                .subcommand(CommandSpec::new("live").permission(ADMIN_PERMISSION).arg(ArgSpec::optional("source")))
+                .subcommand(
+                    CommandSpec::new("zoom").permission(ADMIN_PERMISSION)
+                        .arg(ArgSpec::required("world"))
+                        .arg(ArgSpec::optional("zoom")),
+                )
                 .subcommand(CommandSpec::new("dirty").permission(ADMIN_PERMISSION))
                 .subcommand(CommandSpec::new("flush").permission(ADMIN_PERMISSION))
                 .subcommand(CommandSpec::new("export").permission(ADMIN_PERMISSION))
@@ -1812,6 +3309,7 @@ impl Plugin for SunriseWebmapPlugin {
     }
 
     fn on_disable(&mut self, ctx: &mut PluginContext<'_>) -> SdkResult<()> {
+        self.service.stop_http();
         let persist_result = {
             let store = ctx.config();
             self.service.persist_config(&store)
@@ -2114,6 +3612,7 @@ mod tests {
             max_tile_bytes: 262_144,
             max_exports_per_minute: 1,
             export_enabled: true,
+            ..WebmapConfig::default()
         });
         ok(service.register_world("world", "minecraft:overworld", Projection::Isometric));
         let job = ok(service.export_tile(&mut host, "world", 0, 0, 1_000));
@@ -2142,6 +3641,7 @@ mod tests {
             max_tile_bytes: 1_024,
             max_exports_per_minute: 10,
             export_enabled: true,
+            ..WebmapConfig::default()
         });
         assert!(matches!(
             service.export_tile(&mut host, "world", 2, 0, 61_002),
@@ -2168,6 +3668,7 @@ mod tests {
             max_tile_bytes: 262_144,
             max_exports_per_minute: 10,
             export_enabled: true,
+            ..WebmapConfig::default()
         });
         ok(service.register_world("world", "minecraft:overworld", Projection::Isometric));
         let job = ok(service.export_tile(&mut host, "world", 0, 0, 1_000));
@@ -2265,11 +3766,17 @@ mod tests {
             tile_resolution: 1,
             max_tile_bytes: 99_999_999,
             max_exports_per_minute: 0,
+            http_rate_limit_per_minute: 0,
+            http_max_response_bytes: 1,
+            ..WebmapConfig::default()
         };
         let normalized = config.clone().normalized();
         assert_eq!(normalized.tile_resolution, 8);
         assert_eq!(normalized.max_tile_bytes, MAX_TILE_BYTES_LIMIT);
         assert_eq!(normalized.max_exports_per_minute, 1);
+        assert_eq!(normalized.http_rate_limit_per_minute, 1);
+        assert_eq!(normalized.http_max_response_bytes, 1_024);
+        assert!(normalized.validate_bind());
         ok(save_config(&store, &config));
         assert_eq!(ok(load_config(&store)), normalized);
     }
@@ -2339,6 +3846,246 @@ mod tests {
         assert!(manager.enable_plugin(PLUGIN_NAME, &mut host).is_ok());
         assert_eq!(manager.state(PLUGIN_NAME), Some(&PluginState::Enabled));
         assert!(manager.disable_plugin(PLUGIN_NAME, &mut host).is_ok());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn zoom_pyramid_levels_propagate_and_flush() {
+        let service = WebmapService::new();
+        ok(service.register_world("world", "minecraft:overworld", Projection::Isometric));
+        let view = ok(service.mark_tile_dirty(
+            "world",
+            512,
+            1023,
+            "minecraft:overworld",
+            Projection::Isometric,
+        ));
+        assert_eq!((view.tile_x, view.tile_z), (2, 3));
+        let base = ok(service.zoom_tile("world", 4, 2, 3).ok_or("base zoom tile"));
+        assert_eq!(base.span_blocks, TILE_BLOCKS);
+        assert!(base.dirty);
+        let z3 = ok(service.zoom_tile("world", 3, 1, 1).ok_or("z3"));
+        assert_eq!(z3.span_blocks, TILE_BLOCKS * 2);
+        assert_eq!((z3.min_block_x, z3.min_block_z), (512, 512));
+        assert!(z3.dirty);
+        let z0 = ok(service.zoom_tile("world", 0, 0, 0).ok_or("z0"));
+        assert_eq!(z0.span_blocks, TILE_BLOCKS * 16);
+        assert!(z0.dirty);
+        assert_eq!(service.zoom_pyramid("world").len(), 5);
+        assert!(service.zoom_tile("world", 5, 0, 0).is_none());
+        let _ = service.flush_dirty();
+        assert!(!ok(service.zoom_tile("world", 4, 2, 3).ok_or("base")).dirty);
+        assert!(!ok(service.zoom_tile("world", 3, 1, 1).ok_or("z3")).dirty);
+        assert!(!ok(service.zoom_tile("world", 0, 0, 0).ok_or("z0")).dirty);
+    }
+
+    #[test]
+    fn dirty_journal_flush_is_off_tick_and_replayed_on_restart() {
+        let dir = temp_dir("journal");
+        let service = WebmapService::new();
+        service.set_data_dir(dir.clone());
+        ok(service.register_world("world", "minecraft:overworld", Projection::Flat));
+        ok(service.mark_tile_dirty("world", 0, 0, "minecraft:overworld", Projection::Flat));
+        let job = ok(service.flush_dirty_off_tick(1_000));
+        assert_eq!(job.flushed().len(), 1);
+        assert_eq!(ok(job.join()), 1);
+        service.persist_state().expect("persist");
+        let journal = std::fs::read_to_string(dir.join(DIRTY_JOURNAL_FILE)).expect("journal");
+        assert!(journal.contains("\"world\""));
+        let restarted = WebmapService::new();
+        restarted.set_data_dir(dir.clone());
+        assert!(ok(restarted.load_state()));
+        assert_eq!(restarted.dirty_tiles().len(), 1);
+        assert!(ok(restarted.zoom_tile("world", 3, 0, 0).ok_or("z3")).dirty);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn live_markers_cover_external_sources_and_visible_players() {
+        let service = WebmapService::new();
+        let count = ok(service.set_live_markers(
+            LiveMarkerKind::WorldGuard,
+            vec![LiveMarkerInput {
+                id: "spawn_region".to_owned(),
+                world: "world".to_owned(),
+                x: 1.0,
+                y: 64.0,
+                z: 2.0,
+                label: "Spawn region".to_owned(),
+            }],
+        ));
+        assert_eq!(count, 1);
+        let upserted = ok(service.upsert_live_marker(
+            LiveMarkerKind::Warps,
+            LiveMarkerInput {
+                id: "shop".to_owned(),
+                world: "world".to_owned(),
+                x: 3.0,
+                y: 65.0,
+                z: 4.0,
+                label: "Shop".to_owned(),
+            },
+        ));
+        assert_eq!(upserted.source, LiveMarkerKind::Warps);
+        ok(service.update_player(player(1), "Steve", "world", 1.0, 64.0, 1.0, 0.0));
+        ok(service.update_player(player(2), "Hidden", "world", 2.0, 64.0, 2.0, 0.0));
+        ok(service.set_player_vanish(player(2), true));
+        let live = service.live_markers();
+        assert_eq!(live.len(), 3);
+        assert!(
+            live.iter()
+                .any(|marker| marker.source == LiveMarkerKind::Players && marker.label == "Steve")
+        );
+        assert!(!live.iter().any(|marker| marker.label == "Hidden"));
+        assert_eq!(service.live_markers_in_world("world").len(), 3);
+        assert_eq!(
+            service.set_live_markers(LiveMarkerKind::Players, vec![]),
+            Err(WebmapError::InvalidKind)
+        );
+        service.clear_live_markers(LiveMarkerKind::WorldGuard);
+        assert_eq!(service.live_markers().len(), 2);
+        assert_eq!(
+            LiveMarkerKind::from_name("homes"),
+            Some(LiveMarkerKind::Homes)
+        );
+        assert_eq!(LiveMarkerKind::from_name("bogus"), None);
+    }
+
+    #[test]
+    fn palette_supports_top_down_and_isometric_shading() {
+        use sunrise_plugin_sdk::item::MaterialId;
+        let stone = BlockState::new(MaterialId::vanilla("stone"));
+        let top = block_color_for_palette(&stone, Palette::TopDown);
+        let iso = block_color_for_palette(&stone, Palette::Isometric);
+        assert_eq!(top, "#888888");
+        assert_ne!(top, iso);
+        assert_eq!(Palette::from_projection(Projection::Flat), Palette::TopDown);
+        assert_eq!(
+            Palette::from_projection(Projection::Isometric),
+            Palette::Isometric
+        );
+        assert_eq!(Palette::from_name("iso"), Some(Palette::Isometric));
+        assert_eq!(Palette::from_name("bogus"), None);
+    }
+
+    #[test]
+    fn http_api_is_bounded_read_only_authenticated_and_confined() {
+        let dir = temp_dir("http");
+        let tile_path = dir.join(tile_relative_path("world", 0, 0));
+        std::fs::create_dir_all(tile_path.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&tile_path, b"{\"tile\":true}").expect("tile file");
+
+        let service = Arc::new(WebmapService::new());
+        service.set_data_dir(dir.clone());
+        service.replace_config(WebmapConfig {
+            http_auth_token: "top-secret".to_owned(),
+            http_rate_limit_per_minute: 100,
+            http_max_response_bytes: 4_096,
+            ..WebmapConfig::default()
+        });
+        ok(service.register_world("world", "minecraft:overworld", Projection::Isometric));
+        ok(service.mark_tile_dirty("world", 0, 0, "minecraft:overworld", Projection::Isometric));
+        ok(service.add_marker("spawn", MarkerKind::Spawn, "world", 0.0, 64.0, 0.0, "Spawn"));
+        ok(service.update_player(player(1), "Steve", "world", 0.0, 64.0, 0.0, 0.0));
+
+        let unauthorized = service.handle_http_request("GET", "/api/v1/status", &[], 1_000);
+        assert_eq!(unauthorized.status, 401);
+        assert_eq!(
+            unauthorized.header("Access-Control-Allow-Origin"),
+            Some("*")
+        );
+        assert!(unauthorized.body_text().contains("unauthorized"));
+
+        let auth = vec![("Authorization".to_owned(), "Bearer top-secret".to_owned())];
+        let status = service.handle_http_request("GET", "/api/v1/status", &auth, 1_001);
+        assert_eq!(status.status, 200);
+        assert!(status.body_text().contains(PLUGIN_NAME));
+
+        let markers = service.handle_http_request("GET", "/api/v1/markers", &auth, 1_002);
+        assert_eq!(markers.status, 200);
+        assert!(markers.body_text().contains("spawn"));
+        let players = service.handle_http_request("GET", "/api/v1/players", &auth, 1_003);
+        assert_eq!(players.status, 200);
+        assert!(players.body_text().contains("Steve"));
+        let tile_meta =
+            service.handle_http_request("GET", "/api/v1/worlds/world/tiles/4/0/0", &auth, 1_004);
+        assert_eq!(tile_meta.status, 200);
+        assert!(tile_meta.body_text().contains("span_blocks"));
+        let tile_file = service.handle_http_request("GET", "/api/v1/tiles/world/0/0", &auth, 1_005);
+        assert_eq!(tile_file.status, 200);
+        assert_eq!(tile_file.body, b"{\"tile\":true}");
+        let missing = service.handle_http_request("GET", "/api/v1/tiles/world/1/1", &auth, 1_006);
+        assert_eq!(missing.status, 404);
+
+        let traversal = service.handle_http_request("GET", "/api/v1/../etc/passwd", &auth, 1_007);
+        assert_eq!(traversal.status, 400);
+        let encoded = service.handle_http_request("GET", "/api/v1/%2e%2e/secret", &auth, 1_008);
+        assert_eq!(encoded.status, 400);
+        let post = service.handle_http_request("POST", "/api/v1/status", &auth, 1_009);
+        assert_eq!(post.status, 405);
+        assert_eq!(post.header("Allow"), Some("GET, HEAD, OPTIONS"));
+        let options = service.handle_http_request("OPTIONS", "/api/v1/status", &[], 1_010);
+        assert_eq!(options.status, 204);
+
+        // Query auth works and does not leak through CORS preflight.
+        let query_auth =
+            service.handle_http_request("GET", "/healthz?token=top-secret", &[], 1_011);
+        assert_eq!(query_auth.status, 200);
+
+        // Response cap converts oversized payloads into a bounded 413.
+        for index in 0..80 {
+            ok(service.add_marker(
+                &format!("bulk_{index}"),
+                MarkerKind::Custom,
+                "world",
+                f64::from(index),
+                64.0,
+                0.0,
+                "Bulk marker to exercise response bounds",
+            ));
+        }
+        service.replace_config(WebmapConfig {
+            http_auth_token: String::new(),
+            http_rate_limit_per_minute: 100,
+            http_max_response_bytes: 1_024,
+            ..WebmapConfig::default()
+        });
+        let oversized = service.handle_http_request("GET", "/api/v1/markers", &[], 1_012);
+        assert_eq!(oversized.status, 413);
+        assert!(oversized.body.len() < 1_024);
+
+        // Rate limit rejects requests over the configured minute budget.
+        let limited = Arc::new(WebmapService::new());
+        limited.replace_config(WebmapConfig {
+            http_rate_limit_per_minute: 1,
+            ..WebmapConfig::default()
+        });
+        let first = limited.handle_http_request("GET", "/healthz", &[], 2_000);
+        assert_eq!(first.status, 200);
+        let second = limited.handle_http_request("GET", "/healthz", &[], 2_001);
+        assert_eq!(second.status, 429);
+        assert_eq!(second.header("Retry-After"), Some("60"));
+
+        // Real background listener serves requests and stops on disable.
+        let live = Arc::new(WebmapService::new());
+        live.replace_config(WebmapConfig {
+            http_enabled: true,
+            ..WebmapConfig::default()
+        });
+        let addr = ok(WebmapService::start_http_on(&live, "127.0.0.1:0"));
+        assert_eq!(live.http_addr(), Some(addr));
+        let mut stream = std::net::TcpStream::connect(addr).expect("connect");
+        use std::io::{Read, Write};
+        stream
+            .write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .expect("write");
+        let mut response = String::new();
+        stream.read_to_string(&mut response).expect("read");
+        assert!(response.starts_with("HTTP/1.1 200 OK"));
+        assert!(response.contains("\"status\":\"ok\""));
+        live.stop_http();
+        assert_eq!(live.http_addr(), None);
+        assert_eq!(live.panel_snapshot().http_requests, 1);
         let _ = std::fs::remove_dir_all(dir);
     }
 }
