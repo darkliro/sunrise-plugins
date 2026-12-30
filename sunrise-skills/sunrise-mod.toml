@@ -1,7 +1,7 @@
 id = "sunrise_skills"
 name = "Sunrise Skills"
 version = "0.1.0"
-description = "RPG skills with XP curves, levels, active and passive perks, /skills and /mctop"
+description = "RPG skills with XP curves, active abilities, parties, /mctop leaderboards and PAPI placeholders"
 license = "PolyForm-Shield-1.0.0"
 api = "0.2"
 side = "server"

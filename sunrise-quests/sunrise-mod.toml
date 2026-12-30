@@ -1,7 +1,7 @@
 id = "sunrise_quests"
 name = "Sunrise Quests"
 version = "0.1.0"
-description = "Daily and weekly quests for break, kill, craft and visit objectives with rewards"
+description = "Quests with chains, prerequisites, cooldowns, rotations, party progression and PAPI placeholders"
 license = "PolyForm-Shield-1.0.0"
 api = "0.2"
 side = "server"

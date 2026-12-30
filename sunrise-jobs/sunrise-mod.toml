@@ -1,7 +1,7 @@
 id = "sunrise_jobs"
 name = "Sunrise Jobs"
 version = "0.1.0"
-description = "Jobs with payouts, job levels and anti-farm rate limits for Miner, Woodcutter, Hunter, Farmer and Builder"
+description = "Jobs with payouts, job limits, boosters, activity hooks, /jobs top and PAPI placeholders"
 license = "PolyForm-Shield-1.0.0"
 api = "0.2"
 side = "server"

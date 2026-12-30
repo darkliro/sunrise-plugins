@@ -1,7 +1,7 @@
 id = "sunrise_crates"
 name = "Sunrise Crates"
 version = "0.1.0"
-description = "Virtual and physical keys, weighted loot crates, preview, broadcast announcements and open history"
+description = "Virtual and physical keys, block-bound crates, pity counter, bulk open, reroll and preview"
 license = "PolyForm-Shield-1.0.0"
 api = "0.2"
 side = "server"

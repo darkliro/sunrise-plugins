@@ -1,11 +1,11 @@
 name = "Sunrise Quests"
-summary = "Daily and weekly quests for break, kill, craft and visit objectives with per-player progress and rewards."
+summary = "Quests with chains, prerequisites, cooldowns, rotations, party progress and PAPI placeholders."
 description = """
-Daily and weekly quests for break, kill, craft and visit objectives with per-player progress and rewards.
+Quests with chains, prerequisites, cooldowns, rotations, party progress and PAPI placeholders.
 
 ## Features
 
-- Daily and weekly quests with break, kill, craft and visit objectives\n- Per-player progress with automatic period reset\n- Claimable coin and XP rewards\n- /quests and /quests claim commands\n- Admin panel snapshot JSON
+- Daily and weekly quests with break, kill, craft and visit objectives\n- Multi-step quest chains with prerequisite and cooldown gates\n- Rotating daily and weekly quest pools\n- Shared party progression via /questparty\n- /quests, /quests claim, /quests chains and PAPI placeholders (%quests_*%)\n- Admin panel snapshot JSON
 
 ## Requirements
 

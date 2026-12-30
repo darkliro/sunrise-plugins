@@ -1,11 +1,11 @@
 name = "Sunrise Jobs"
-summary = "Jobs with payouts, job levels and anti-farm rate limits, plus /jobs commands."
+summary = "Jobs with multi-job limits, boosters, activity hooks, leaderboards and PAPI placeholders."
 description = """
-Jobs with payouts, job levels and anti-farm rate limits, plus /jobs commands.
+Jobs with multi-job limits, boosters, activity hooks, leaderboards and PAPI placeholders.
 
 ## Features
 
-- Five jobs: Miner, Woodcutter, Hunter, Farmer and Builder\n- Per-action payouts with job level scaling\n- Sliding-window anti-farm rate limits per player and job\n- /jobs join, leave, stats and list\n- Admin panel snapshot JSON
+- Seven jobs: Miner, Woodcutter, Hunter, Farmer, Builder, Fisher and Enchanter\n- Per-action payouts with job level scaling and configurable job limits\n- Global and per-job XP/money boosters with expiry\n- Furnace, brewing, enchanting and fishing hooks\n- Sliding-window anti-farm rate limits, /jobs top and PAPI placeholders (%jobs_*%)\n- Admin panel snapshot JSON
 
 ## Requirements
 

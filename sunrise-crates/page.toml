@@ -1,11 +1,11 @@
 name = "Sunrise Crates"
-summary = "Virtual and physical keys, weighted loot tables, preview, broadcast announcements and open history."
+summary = "Crates with physical block bindings, guaranteed pity, bulk open, reroll and preview."
 description = """
-Virtual and physical keys, weighted loot tables, preview, broadcast announcements and open history.
+Crates with physical block bindings, guaranteed pity, bulk open, reroll and preview.
 
 ## Features
 
-- Virtual and physical key balances per player\n- Weighted loot tables with deterministic rolls and rarity\n- Crate preview with computed drop chances\n- Broadcast announcements for rare rewards and open history\n- /crate commands and admin panel snapshot JSON
+- Virtual and physical key balances per player\n- Weighted loot tables, preview with computed chances and open history\n- Physical block bindings with right-click preview and sneak-open\n- Guaranteed pity counter per player and crate\n- Bulk open and reroll commands, broadcasts for rare rewards\n- /crate commands and admin panel snapshot JSON
 
 ## Requirements
 

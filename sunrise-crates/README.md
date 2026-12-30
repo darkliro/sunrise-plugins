@@ -11,7 +11,7 @@ the Sunrise SDK.
 ## Overview
 
 Virtual and physical keys, weighted loot tables, preview, broadcast announcements, open history,
-and `/crate`.
+physical block bindings with preview/open, guaranteed pity counter, bulk open, reroll, and `/crate`.
 
 ## Building and testing
 

@@ -1,11 +1,11 @@
 name = "Sunrise Skills"
-summary = "RPG skills with XP curves and levels, active and passive perks, /skills and /mctop."
+summary = "RPG skills with XP curves, active abilities, parties, leaderboards and PAPI placeholders."
 description = """
-RPG skills with XP curves and levels, active and passive perks, /skills and /mctop.
+RPG skills with XP curves, active abilities, parties, leaderboards and PAPI placeholders.
 
 ## Features
 
-- Six skills: Mining, Woodcutting, Combat, Archery, Herbalism and Fishing\n- Quadratic XP curves up to level 100 with level-up detection\n- Active perks unlocked at milestones and passive numeric bonuses\n- /skills, /skills top and /mctop commands\n- Admin panel snapshot JSON
+- Six skills: Mining, Woodcutting, Combat, Archery, Herbalism and Fishing\n- Active abilities: Super Breaker, Tree Feller, Giga Drill and Berserk with cooldowns\n- Passive numeric bonuses and milestone perks\n- XP-sharing parties via /party\n- /skills, /mctop leaderboards and PAPI placeholders (%skills_*%)\n- Admin panel snapshot JSON
 
 ## Requirements
 

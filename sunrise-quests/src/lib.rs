@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 //! `sunrise-quests`: daily and weekly quests with per-player progress and rewards.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -33,6 +33,9 @@ pub const QUESTS_PREFIX: &str = "[Quests]";
 pub const DAY_MS: u64 = 86_400_000;
 pub const WEEK_MS: u64 = 7 * DAY_MS;
 pub const MAX_QUESTS: usize = 128;
+pub const MAX_PARTY_SIZE: usize = 8;
+
+mod placeholders;
 
 mod storage;
 use crate::storage::{atomic_write, confined_read_path, confined_write_path};
@@ -42,6 +45,13 @@ use crate::storage::{atomic_write, confined_read_path, confined_write_path};
 pub struct QuestsConfig {
     pub quests: Vec<QuestDefinition>,
     pub payout_enabled: bool,
+    pub prerequisites: BTreeMap<String, Vec<String>>,
+    pub cooldowns_ms: BTreeMap<String, u64>,
+    pub chains: Vec<QuestChainDefinition>,
+    pub daily_rotation: Vec<String>,
+    pub weekly_rotation: Vec<String>,
+    pub daily_rotation_count: u32,
+    pub weekly_rotation_count: u32,
 }
 
 impl Default for QuestsConfig {
@@ -49,23 +59,42 @@ impl Default for QuestsConfig {
         Self {
             quests: Vec::new(),
             payout_enabled: true,
+            prerequisites: BTreeMap::new(),
+            cooldowns_ms: BTreeMap::new(),
+            chains: Vec::new(),
+            daily_rotation: Vec::new(),
+            weekly_rotation: Vec::new(),
+            daily_rotation_count: 0,
+            weekly_rotation_count: 0,
         }
+    }
+}
+
+impl QuestsConfig {
+    #[must_use]
+    pub fn normalized(mut self) -> Self {
+        self.daily_rotation_count = self.daily_rotation_count.min(32);
+        self.weekly_rotation_count = self.weekly_rotation_count.min(32);
+        self
     }
 }
 
 pub fn load_config(store: &dyn ConfigStore) -> SdkResult<QuestsConfig> {
     match store.load_raw(CONFIG_PATH)? {
-        Some(raw) => toml::from_str::<QuestsConfig>(&raw).map_err(|err| {
-            sunrise_plugin_sdk::error::SdkError::ConfigError(format!(
-                "invalid {CONFIG_PATH}: {err}"
-            ))
-        }),
-        None => Ok(QuestsConfig::default()),
+        Some(raw) => toml::from_str::<QuestsConfig>(&raw)
+            .map(QuestsConfig::normalized)
+            .map_err(|err| {
+                sunrise_plugin_sdk::error::SdkError::ConfigError(format!(
+                    "invalid {CONFIG_PATH}: {err}"
+                ))
+            }),
+        None => Ok(QuestsConfig::default().normalized()),
     }
 }
 
 pub fn save_config(store: &dyn ConfigStore, config: &QuestsConfig) -> SdkResult<()> {
-    let raw = toml::to_string(config).map_err(|err| {
+    let normalized = config.clone().normalized();
+    let raw = toml::to_string(&normalized).map_err(|err| {
         sunrise_plugin_sdk::error::SdkError::ConfigError(format!(
             "failed to render {CONFIG_PATH}: {err}"
         ))
@@ -165,6 +194,25 @@ impl QuestDefinition {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuestChainDefinition {
+    pub id: String,
+    pub name: String,
+    pub steps: Vec<String>,
+    pub reward_coins: u64,
+    pub reward_xp: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ChainProgressView {
+    pub id: String,
+    pub name: String,
+    pub steps: Vec<String>,
+    pub current_step: usize,
+    pub completed: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct PlayerQuestView {
     pub id: String,
@@ -185,6 +233,9 @@ pub struct ClaimReward {
     pub quest_id: String,
     pub coins: u64,
     pub xp: u64,
+    pub chain_id: Option<String>,
+    pub chain_coins: u64,
+    pub chain_xp: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -195,6 +246,12 @@ pub enum QuestError {
     UnknownQuest,
     NotCompleted,
     AlreadyClaimed,
+    PrerequisiteMissing,
+    OnCooldown(u64),
+    QuestNotActive,
+    AlreadyInParty,
+    NotInParty,
+    PartyFull,
 }
 
 impl fmt::Display for QuestError {
@@ -208,6 +265,14 @@ impl fmt::Display for QuestError {
             Self::UnknownQuest => f.write_str("quest was not found"),
             Self::NotCompleted => f.write_str("quest is not completed yet"),
             Self::AlreadyClaimed => f.write_str("quest reward was already claimed"),
+            Self::PrerequisiteMissing => f.write_str("quest prerequisites are not completed"),
+            Self::OnCooldown(remaining) => {
+                write!(f, "quest is on cooldown for {} ms", remaining)
+            }
+            Self::QuestNotActive => f.write_str("quest is not in the current rotation"),
+            Self::AlreadyInParty => f.write_str("player is already in a party"),
+            Self::NotInParty => f.write_str("player is not in a party"),
+            Self::PartyFull => f.write_str("party is full"),
         }
     }
 }
@@ -258,6 +323,32 @@ struct StoredState {
     coins_awarded: u64,
     #[serde(default)]
     xp_awarded: u64,
+    #[serde(default)]
+    completed_quests: BTreeMap<PlayerId, BTreeSet<String>>,
+    #[serde(default)]
+    completed_chains: BTreeMap<PlayerId, BTreeSet<String>>,
+    #[serde(default)]
+    last_claim: BTreeMap<PlayerId, BTreeMap<String, u64>>,
+    #[serde(default)]
+    parties: BTreeMap<PlayerId, BTreeSet<PlayerId>>,
+    #[serde(default)]
+    chain_completions: u64,
+    #[serde(default)]
+    party_progress_shared: u64,
+    #[serde(default)]
+    prerequisites: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    cooldowns_ms: BTreeMap<String, u64>,
+    #[serde(default)]
+    chains: Vec<QuestChainDefinition>,
+    #[serde(default)]
+    daily_rotation: Vec<String>,
+    #[serde(default)]
+    weekly_rotation: Vec<String>,
+    #[serde(default)]
+    daily_rotation_count: u32,
+    #[serde(default)]
+    weekly_rotation_count: u32,
 }
 
 struct QuestsState {
@@ -269,6 +360,19 @@ struct QuestsState {
     coins_awarded: u64,
     xp_awarded: u64,
     payout_enabled: bool,
+    prerequisites: BTreeMap<String, Vec<String>>,
+    cooldowns_ms: BTreeMap<String, u64>,
+    chains: Vec<QuestChainDefinition>,
+    daily_rotation: Vec<String>,
+    weekly_rotation: Vec<String>,
+    daily_rotation_count: u32,
+    weekly_rotation_count: u32,
+    completed_quests: BTreeMap<PlayerId, BTreeSet<String>>,
+    completed_chains: BTreeMap<PlayerId, BTreeSet<String>>,
+    last_claim: BTreeMap<PlayerId, BTreeMap<String, u64>>,
+    parties: BTreeMap<PlayerId, BTreeSet<PlayerId>>,
+    chain_completions: u64,
+    party_progress_shared: u64,
     revision: u64,
 }
 
@@ -298,6 +402,19 @@ impl QuestsService {
                 coins_awarded: 0,
                 xp_awarded: 0,
                 payout_enabled: true,
+                prerequisites: BTreeMap::new(),
+                cooldowns_ms: BTreeMap::new(),
+                chains: Vec::new(),
+                daily_rotation: Vec::new(),
+                weekly_rotation: Vec::new(),
+                daily_rotation_count: 0,
+                weekly_rotation_count: 0,
+                completed_quests: BTreeMap::new(),
+                completed_chains: BTreeMap::new(),
+                last_claim: BTreeMap::new(),
+                parties: BTreeMap::new(),
+                chain_completions: 0,
+                party_progress_shared: 0,
                 revision: 0,
             }),
             data_dir: Mutex::new(None),
@@ -325,18 +442,38 @@ impl QuestsService {
         QuestsConfig {
             quests: state.quests.values().cloned().collect(),
             payout_enabled: state.payout_enabled,
+            prerequisites: state.prerequisites.clone(),
+            cooldowns_ms: state.cooldowns_ms.clone(),
+            chains: state.chains.clone(),
+            daily_rotation: state.daily_rotation.clone(),
+            weekly_rotation: state.weekly_rotation.clone(),
+            daily_rotation_count: state.daily_rotation_count,
+            weekly_rotation_count: state.weekly_rotation_count,
         }
     }
 
     pub fn apply_config(&self, config: QuestsConfig) -> Result<(), QuestError> {
+        let config = config.normalized();
         for definition in &config.quests {
             validate_definition(definition)?;
         }
         if config.quests.len() > MAX_QUESTS {
             return Err(QuestError::TooManyQuests);
         }
+        for chain in &config.chains {
+            if chain.id.trim().is_empty() || chain.steps.is_empty() {
+                return Err(QuestError::InvalidDefinition);
+            }
+        }
         let mut state = self.lock();
         state.payout_enabled = config.payout_enabled;
+        state.prerequisites = config.prerequisites;
+        state.cooldowns_ms = config.cooldowns_ms;
+        state.chains = config.chains;
+        state.daily_rotation = config.daily_rotation;
+        state.weekly_rotation = config.weekly_rotation;
+        state.daily_rotation_count = config.daily_rotation_count;
+        state.weekly_rotation_count = config.weekly_rotation_count;
         for definition in config.quests {
             state.quests.insert(definition.id.clone(), definition);
         }
@@ -374,6 +511,19 @@ impl QuestsService {
                 claims: state.claims,
                 coins_awarded: state.coins_awarded,
                 xp_awarded: state.xp_awarded,
+                completed_quests: state.completed_quests.clone(),
+                completed_chains: state.completed_chains.clone(),
+                last_claim: state.last_claim.clone(),
+                parties: state.parties.clone(),
+                chain_completions: state.chain_completions,
+                party_progress_shared: state.party_progress_shared,
+                prerequisites: state.prerequisites.clone(),
+                cooldowns_ms: state.cooldowns_ms.clone(),
+                chains: state.chains.clone(),
+                daily_rotation: state.daily_rotation.clone(),
+                weekly_rotation: state.weekly_rotation.clone(),
+                daily_rotation_count: state.daily_rotation_count,
+                weekly_rotation_count: state.weekly_rotation_count,
             },
         ))
     }
@@ -427,6 +577,19 @@ impl QuestsService {
         state.claims = stored.claims;
         state.coins_awarded = stored.coins_awarded;
         state.xp_awarded = stored.xp_awarded;
+        state.completed_quests = stored.completed_quests;
+        state.completed_chains = stored.completed_chains;
+        state.last_claim = stored.last_claim;
+        state.parties = stored.parties;
+        state.chain_completions = stored.chain_completions;
+        state.party_progress_shared = stored.party_progress_shared;
+        state.prerequisites = stored.prerequisites;
+        state.cooldowns_ms = stored.cooldowns_ms;
+        state.chains = stored.chains;
+        state.daily_rotation = stored.daily_rotation;
+        state.weekly_rotation = stored.weekly_rotation;
+        state.daily_rotation_count = stored.daily_rotation_count;
+        state.weekly_rotation_count = stored.weekly_rotation_count;
         state.revision = state.revision.saturating_add(1);
         Ok(true)
     }
@@ -534,6 +697,68 @@ impl QuestsService {
         removed
     }
 
+    pub fn register_chain(&self, chain: QuestChainDefinition) -> Result<(), QuestError> {
+        if chain.id.trim().is_empty() || chain.steps.is_empty() {
+            return Err(QuestError::InvalidDefinition);
+        }
+        {
+            let mut state = self.lock();
+            if state.chains.iter().any(|existing| existing.id == chain.id) {
+                return Err(QuestError::DuplicateQuest);
+            }
+            state.chains.push(chain);
+            state.revision = state.revision.saturating_add(1);
+        }
+        self.persist_state_async();
+        Ok(())
+    }
+
+    pub fn set_prerequisites(&self, quest_id: &str, prerequisites: Vec<String>) {
+        {
+            let mut state = self.lock();
+            if prerequisites.is_empty() {
+                state.prerequisites.remove(quest_id);
+            } else {
+                state
+                    .prerequisites
+                    .insert(quest_id.to_owned(), prerequisites);
+            }
+            state.revision = state.revision.saturating_add(1);
+        }
+        self.persist_state_async();
+    }
+
+    pub fn set_cooldown_ms(&self, quest_id: &str, cooldown_ms: u64) {
+        {
+            let mut state = self.lock();
+            if cooldown_ms == 0 {
+                state.cooldowns_ms.remove(quest_id);
+            } else {
+                state.cooldowns_ms.insert(quest_id.to_owned(), cooldown_ms);
+            }
+            state.revision = state.revision.saturating_add(1);
+        }
+        self.persist_state_async();
+    }
+
+    pub fn set_rotation(&self, period: QuestPeriod, quest_ids: Vec<String>, count: u32) {
+        {
+            let mut state = self.lock();
+            match period {
+                QuestPeriod::Daily => {
+                    state.daily_rotation = quest_ids;
+                    state.daily_rotation_count = count.min(32);
+                }
+                QuestPeriod::Weekly => {
+                    state.weekly_rotation = quest_ids;
+                    state.weekly_rotation_count = count.min(32);
+                }
+            }
+            state.revision = state.revision.saturating_add(1);
+        }
+        self.persist_state_async();
+    }
+
     fn synced_entry(
         quest: &QuestDefinition,
         existing: Option<&ProgressEntry>,
@@ -551,6 +776,71 @@ impl QuestsService {
         }
     }
 
+    fn rotation_active(
+        pool: &[String],
+        count: u32,
+        period: QuestPeriod,
+        now_ms: u64,
+    ) -> Option<BTreeSet<String>> {
+        if pool.is_empty() || count == 0 {
+            return None;
+        }
+        let take = (count as usize).min(pool.len());
+        let start = ((period.index(now_ms) as usize).saturating_mul(take)) % pool.len();
+        let mut active = BTreeSet::new();
+        for offset in 0..take {
+            if let Some(id) = pool.get((start + offset) % pool.len()) {
+                active.insert(id.clone());
+            }
+        }
+        Some(active)
+    }
+
+    fn is_quest_active(state: &QuestsState, quest: &QuestDefinition, now_ms: u64) -> bool {
+        let rotation = match quest.period {
+            QuestPeriod::Daily => Self::rotation_active(
+                &state.daily_rotation,
+                state.daily_rotation_count,
+                QuestPeriod::Daily,
+                now_ms,
+            ),
+            QuestPeriod::Weekly => Self::rotation_active(
+                &state.weekly_rotation,
+                state.weekly_rotation_count,
+                QuestPeriod::Weekly,
+                now_ms,
+            ),
+        };
+        rotation.is_none_or(|active| active.contains(&quest.id))
+    }
+
+    fn is_quest_locked(state: &QuestsState, player: PlayerId, quest_id: &str) -> bool {
+        if let Some(prereqs) = state.prerequisites.get(quest_id) {
+            let completed = state.completed_quests.get(&player);
+            for prereq in prereqs {
+                if !completed.is_some_and(|set| set.contains(prereq)) {
+                    return true;
+                }
+            }
+        }
+        for chain in &state.chains {
+            if let Some(index) = chain.steps.iter().position(|step| step == quest_id) {
+                if index > 0 {
+                    let previous = &chain.steps[index - 1];
+                    if !state
+                        .completed_quests
+                        .get(&player)
+                        .is_some_and(|set| set.contains(previous))
+                    {
+                        return true;
+                    }
+                }
+                break;
+            }
+        }
+        false
+    }
+
     /// Records one objective event for `player`, advancing matching quests.
     pub fn record_event(
         &self,
@@ -564,7 +854,16 @@ impl QuestsService {
             let quests = state.quests.clone();
             let mut entries = state.progress.remove(&player).unwrap_or_default();
             let mut updated = Vec::new();
-            for quest in quests.values().filter(|quest| quest.matches(kind, target)) {
+            let matching: Vec<QuestDefinition> = quests
+                .values()
+                .filter(|quest| {
+                    quest.matches(kind, target)
+                        && Self::is_quest_active(&state, quest, now_ms)
+                        && !Self::is_quest_locked(&state, player, &quest.id)
+                })
+                .cloned()
+                .collect();
+            for quest in &matching {
                 let existing = entries.get(&quest.id).cloned();
                 let mut entry = Self::synced_entry(quest, existing.as_ref(), now_ms);
                 if !entry.completed {
@@ -600,6 +899,7 @@ impl QuestsService {
         state
             .quests
             .values()
+            .filter(|quest| Self::is_quest_active(&state, quest, now_ms))
             .map(|quest| {
                 let existing = entries.and_then(|map| map.get(&quest.id));
                 let entry = Self::synced_entry(quest, existing, now_ms);
@@ -617,6 +917,25 @@ impl QuestsService {
                 .get(quest_id)
                 .cloned()
                 .ok_or(QuestError::UnknownQuest)?;
+            if !Self::is_quest_active(&state, &quest, now_ms) {
+                return Err(QuestError::QuestNotActive);
+            }
+            if Self::is_quest_locked(&state, player, quest_id) {
+                return Err(QuestError::PrerequisiteMissing);
+            }
+            if let Some(cooldown) = state.cooldowns_ms.get(quest_id).copied()
+                && cooldown > 0
+                && let Some(last) = state
+                    .last_claim
+                    .get(&player)
+                    .and_then(|entries| entries.get(quest_id))
+                    .copied()
+            {
+                let ready_at = last.saturating_add(cooldown);
+                if now_ms < ready_at {
+                    return Err(QuestError::OnCooldown(ready_at.saturating_sub(now_ms)));
+                }
+            }
             let mut entries = state.progress.remove(&player).unwrap_or_default();
             let existing = entries.get(quest_id).cloned();
             let mut entry = Self::synced_entry(&quest, existing.as_ref(), now_ms);
@@ -631,18 +950,222 @@ impl QuestsService {
             entry.claimed = true;
             entries.insert(quest_id.to_owned(), entry);
             state.progress.insert(player, entries);
+            state
+                .completed_quests
+                .entry(player)
+                .or_default()
+                .insert(quest_id.to_owned());
+            state
+                .last_claim
+                .entry(player)
+                .or_default()
+                .insert(quest_id.to_owned(), now_ms);
+
+            let completed_chain = state.chains.iter().find_map(|chain| {
+                if chain.steps.last().is_some_and(|last| last == quest_id) {
+                    let all_steps_done = state
+                        .completed_quests
+                        .get(&player)
+                        .is_some_and(|set| chain.steps.iter().all(|step| set.contains(step)));
+                    let already_done = state
+                        .completed_chains
+                        .get(&player)
+                        .is_some_and(|set| set.contains(&chain.id));
+                    if all_steps_done && !already_done {
+                        return Some((chain.id.clone(), chain.reward_coins, chain.reward_xp));
+                    }
+                }
+                None
+            });
+            let mut chain_id = None;
+            let mut chain_coins = 0u64;
+            let mut chain_xp = 0u64;
+            if let Some((id, coins, xp)) = completed_chain {
+                state
+                    .completed_chains
+                    .entry(player)
+                    .or_default()
+                    .insert(id.clone());
+                state.chain_completions = state.chain_completions.saturating_add(1);
+                chain_id = Some(id);
+                chain_coins = coins;
+                chain_xp = xp;
+            }
+            let coins = quest.reward_coins.saturating_add(chain_coins);
+            let xp = quest.reward_xp.saturating_add(chain_xp);
             state.claims = state.claims.saturating_add(1);
-            state.coins_awarded = state.coins_awarded.saturating_add(quest.reward_coins);
-            state.xp_awarded = state.xp_awarded.saturating_add(quest.reward_xp);
+            state.coins_awarded = state.coins_awarded.saturating_add(coins);
+            state.xp_awarded = state.xp_awarded.saturating_add(xp);
             state.revision = state.revision.saturating_add(1);
             ClaimReward {
                 quest_id: quest.id,
-                coins: quest.reward_coins,
-                xp: quest.reward_xp,
+                coins,
+                xp,
+                chain_id,
+                chain_coins,
+                chain_xp,
             }
         };
         self.persist_state_async();
         Ok(reward)
+    }
+
+    /// Records an objective for `player` and shares it with online party members.
+    pub fn record_event_shared(
+        &self,
+        player: PlayerId,
+        kind: QuestKind,
+        target: &str,
+        online: &[PlayerId],
+    ) -> Vec<(PlayerId, Vec<PlayerQuestView>)> {
+        let recipients: Vec<PlayerId> = {
+            let state = self.lock();
+            let mut recipients = vec![player];
+            if let Some(leader) = Self::party_of_locked(&state, player)
+                && let Some(members) = state.parties.get(&leader)
+            {
+                for member in members {
+                    if *member != player && online.contains(member) {
+                        recipients.push(*member);
+                    }
+                }
+            }
+            recipients
+        };
+        let mut results = Vec::with_capacity(recipients.len());
+        for recipient in recipients {
+            let updated = self.record_event(recipient, kind, target);
+            if recipient != player && !updated.is_empty() {
+                let mut state = self.lock();
+                state.party_progress_shared = state.party_progress_shared.saturating_add(1);
+                state.revision = state.revision.saturating_add(1);
+                drop(state);
+                self.persist_state_async();
+            }
+            results.push((recipient, updated));
+        }
+        results
+    }
+
+    #[must_use]
+    pub fn completed_quest_count(&self, player: PlayerId) -> usize {
+        self.lock()
+            .completed_quests
+            .get(&player)
+            .map(BTreeSet::len)
+            .unwrap_or(0)
+    }
+
+    #[must_use]
+    pub fn chain_progress(&self, player: PlayerId) -> Vec<ChainProgressView> {
+        let state = self.lock();
+        let completed = state.completed_quests.get(&player);
+        state
+            .chains
+            .iter()
+            .map(|chain| {
+                let mut current_step = 0usize;
+                for step in &chain.steps {
+                    if completed.is_some_and(|set| set.contains(step)) {
+                        current_step += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let completed = current_step >= chain.steps.len();
+                ChainProgressView {
+                    id: chain.id.clone(),
+                    name: chain.name.clone(),
+                    steps: chain.steps.clone(),
+                    current_step: current_step.min(chain.steps.len()),
+                    completed,
+                }
+            })
+            .collect()
+    }
+
+    fn party_of_locked(state: &QuestsState, player: PlayerId) -> Option<PlayerId> {
+        state
+            .parties
+            .iter()
+            .find(|(_, members)| members.contains(&player))
+            .map(|(leader, _)| *leader)
+    }
+
+    #[must_use]
+    pub fn party_of(&self, player: PlayerId) -> Option<PlayerId> {
+        let state = self.lock();
+        Self::party_of_locked(&state, player)
+    }
+
+    #[must_use]
+    pub fn party_members(&self, player: PlayerId) -> Vec<PlayerId> {
+        let state = self.lock();
+        Self::party_of_locked(&state, player)
+            .and_then(|leader| state.parties.get(&leader))
+            .map(|members| members.iter().copied().collect())
+            .unwrap_or_default()
+    }
+
+    pub fn create_party(&self, leader: PlayerId) -> Result<(), QuestError> {
+        {
+            let mut state = self.lock();
+            if Self::party_of_locked(&state, leader).is_some() {
+                return Err(QuestError::AlreadyInParty);
+            }
+            let mut members = BTreeSet::new();
+            members.insert(leader);
+            state.parties.insert(leader, members);
+            state.revision = state.revision.saturating_add(1);
+        }
+        self.persist_state_async();
+        Ok(())
+    }
+
+    pub fn join_party(&self, leader: PlayerId, member: PlayerId) -> Result<(), QuestError> {
+        {
+            let mut state = self.lock();
+            if member == leader {
+                return Err(QuestError::AlreadyInParty);
+            }
+            if Self::party_of_locked(&state, member).is_some() {
+                return Err(QuestError::AlreadyInParty);
+            }
+            let Some(members) = state.parties.get_mut(&leader) else {
+                return Err(QuestError::NotInParty);
+            };
+            if members.len() >= MAX_PARTY_SIZE {
+                return Err(QuestError::PartyFull);
+            }
+            members.insert(member);
+            state.revision = state.revision.saturating_add(1);
+        }
+        self.persist_state_async();
+        Ok(())
+    }
+
+    pub fn leave_party(&self, player: PlayerId) -> bool {
+        let removed = {
+            let mut state = self.lock();
+            let Some(leader) = Self::party_of_locked(&state, player) else {
+                return false;
+            };
+            let Some(members) = state.parties.get_mut(&leader) else {
+                return false;
+            };
+            members.remove(&player);
+            if members.is_empty() {
+                state.parties.remove(&leader);
+            } else if leader == player {
+                let new_leader = members.iter().next().copied().unwrap_or(player);
+                let remaining = state.parties.remove(&leader).unwrap_or_default();
+                state.parties.insert(new_leader, remaining);
+            }
+            state.revision = state.revision.saturating_add(1);
+            true
+        };
+        self.persist_state_async();
+        removed
     }
 
     #[must_use]
@@ -665,6 +1188,10 @@ impl QuestsService {
             claims: state.claims,
             coins_awarded: state.coins_awarded,
             xp_awarded: state.xp_awarded,
+            chains: state.chains.len(),
+            chain_completions: state.chain_completions,
+            parties: state.parties.len(),
+            party_progress_shared: state.party_progress_shared,
         }
     }
 
@@ -702,6 +1229,9 @@ impl QuestsService {
                 PanelWidget::metric("completions", snapshot.completions as f64),
                 PanelWidget::metric("claims", snapshot.claims as f64),
                 PanelWidget::metric("coins_awarded", snapshot.coins_awarded as f64),
+                PanelWidget::metric("chains", snapshot.chains as f64),
+                PanelWidget::metric("chain_completions", snapshot.chain_completions as f64),
+                PanelWidget::metric("parties", snapshot.parties as f64),
                 PanelWidget::log(lines),
             ])
     }
@@ -741,6 +1271,10 @@ pub struct QuestsPanelSnapshot {
     pub claims: u64,
     pub coins_awarded: u64,
     pub xp_awarded: u64,
+    pub chains: usize,
+    pub chain_completions: u64,
+    pub parties: usize,
+    pub party_progress_shared: u64,
 }
 
 #[must_use]
@@ -878,10 +1412,98 @@ fn handle_quests_command(
                 }
             }
         }
+        Some("chains") => {
+            let chains = service.chain_progress(player);
+            let message = if chains.is_empty() {
+                format!("{QUESTS_PREFIX} No quest chains are configured.")
+            } else {
+                let lines: Vec<String> = chains
+                    .iter()
+                    .map(|chain| {
+                        format!(
+                            "{} {}/{} [{}]",
+                            chain.id,
+                            chain.current_step,
+                            chain.steps.len(),
+                            if chain.completed { "done" } else { "active" }
+                        )
+                    })
+                    .collect();
+                format!("{QUESTS_PREFIX} Chains: {}", lines.join(" | "))
+            };
+            sink.send_message(&message);
+            CommandResult::Ok(Some(message))
+        }
         Some(other) => {
             let message = format!("{QUESTS_PREFIX} Unknown subcommand '{other}'.");
             sink.send_message(&message);
             CommandResult::Usage(message)
+        }
+    }
+}
+
+fn handle_questparty_command(
+    service: &QuestsService,
+    ctx: &CommandContext<'_>,
+    server: &mut dyn ServerContext,
+    sink: &mut dyn sunrise_plugin_sdk::actor::MessageSink,
+) -> CommandResult {
+    let Some(player) = ctx.actor.player_id() else {
+        let message = format!("{QUESTS_PREFIX} Player-only command.");
+        sink.send_message(&message);
+        return CommandResult::Error(message);
+    };
+    let result = match ctx.args.first().map(String::as_str) {
+        None | Some("info") => {
+            let members = service.party_members(player);
+            let message = if members.is_empty() {
+                format!("{QUESTS_PREFIX} You are not in a party.")
+            } else {
+                let names: Vec<String> = members.iter().map(ToString::to_string).collect();
+                format!("{QUESTS_PREFIX} Party members: {}", names.join(", "))
+            };
+            sink.send_message(&message);
+            return CommandResult::Ok(Some(message));
+        }
+        Some("create") => service
+            .create_party(player)
+            .map(|()| format!("{QUESTS_PREFIX} Party created.")),
+        Some("join") => {
+            let Some(raw) = ctx.args.get(1) else {
+                return CommandResult::Usage("/questparty join <player>".to_owned());
+            };
+            let Some(target) = resolve_player(server, raw) else {
+                let message = format!("{QUESTS_PREFIX} Unknown player '{raw}'.");
+                sink.send_message(&message);
+                return CommandResult::Error(message);
+            };
+            let leader = service.party_of(target).unwrap_or(target);
+            service
+                .join_party(leader, player)
+                .map(|()| format!("{QUESTS_PREFIX} Joined the party of {leader}."))
+        }
+        Some("leave") => {
+            if service.leave_party(player) {
+                Ok(format!("{QUESTS_PREFIX} Left your party."))
+            } else {
+                Err(QuestError::NotInParty)
+            }
+        }
+        Some(other) => {
+            let message = format!("{QUESTS_PREFIX} Unknown subcommand '{other}'.");
+            sink.send_message(&message);
+            return CommandResult::Usage(message);
+        }
+    };
+    match result {
+        Ok(message) => {
+            sink.send_message(&message);
+            CommandResult::Ok(Some(message))
+        }
+        Err(err) => {
+            let message = format!("{QUESTS_PREFIX} {err}");
+            sink.send_message(&message);
+            CommandResult::Error(message)
         }
     }
 }
@@ -1062,11 +1684,28 @@ fn register_commands(ctx: &mut PluginContext<'_>, service: Arc<QuestsService>) -
     ctx.register_command(
         CommandSpec::new("quests")
             .description("View and claim daily and weekly quests")
-            .usage("/quests <list|claim>")
+            .usage("/quests <list|claim|chains>")
             .subcommand(CommandSpec::new("list"))
-            .subcommand(CommandSpec::new("claim").arg(ArgSpec::required("quest_id"))),
+            .subcommand(CommandSpec::new("claim").arg(ArgSpec::required("quest_id")))
+            .subcommand(CommandSpec::new("chains")),
         Box::new(move |command_ctx, server, sink| {
             handle_quests_command(&quests_service, command_ctx, server, sink)
+        }),
+    )?;
+    let party_service = Arc::clone(&service);
+    ctx.register_command(
+        CommandSpec::new("questparty")
+            .description("Manage your shared-progress quest party")
+            .usage("/questparty <create|join|leave|info>")
+            .subcommand(CommandSpec::new("create"))
+            .subcommand(
+                CommandSpec::new("join")
+                    .arg(ArgSpec::required("player").with_type(ArgumentType::Word)),
+            )
+            .subcommand(CommandSpec::new("leave"))
+            .subcommand(CommandSpec::new("info")),
+        Box::new(move |command_ctx, server, sink| {
+            handle_questparty_command(&party_service, command_ctx, server, sink)
         }),
     )?;
     let admin_service = Arc::clone(&service);
@@ -1104,15 +1743,16 @@ fn register_commands(ctx: &mut PluginContext<'_>, service: Arc<QuestsService>) -
 
 fn register_events(ctx: &mut PluginContext<'_>, service: Arc<QuestsService>) {
     let break_service = Arc::clone(&service);
-    ctx.subscribe::<BlockBreakEvent>(EventPriority::Normal, move |event, _server| {
+    ctx.subscribe::<BlockBreakEvent>(EventPriority::Normal, move |event, server| {
         if event.cancelled {
             return;
         }
         let key = event.block.material.key().key().to_owned();
-        let _ = break_service.record_event(event.player, QuestKind::Break, &key);
+        let online = server.online_player_ids();
+        let _ = break_service.record_event_shared(event.player, QuestKind::Break, &key, &online);
     });
     let craft_service = Arc::clone(&service);
-    ctx.subscribe::<CraftItemEvent>(EventPriority::Normal, move |event, _server| {
+    ctx.subscribe::<CraftItemEvent>(EventPriority::Normal, move |event, server| {
         if event.cancelled {
             return;
         }
@@ -1121,7 +1761,8 @@ fn register_events(ctx: &mut PluginContext<'_>, service: Arc<QuestsService>) {
             .as_ref()
             .map(|item| item.material.key().key().to_owned())
             .unwrap_or_else(|| event.recipe_key.key().to_owned());
-        let _ = craft_service.record_event(event.player, QuestKind::Craft, &key);
+        let online = server.online_player_ids();
+        let _ = craft_service.record_event_shared(event.player, QuestKind::Craft, &key, &online);
     });
     let kill_service = Arc::clone(&service);
     ctx.subscribe::<EntityDamageByEntityEvent>(EventPriority::Normal, move |event, server| {
@@ -1131,14 +1772,15 @@ fn register_events(ctx: &mut PluginContext<'_>, service: Arc<QuestsService>) {
         let Some(player) = server.player_by_entity(event.damager_id) else {
             return;
         };
-        let _ = kill_service.record_event(player, QuestKind::Kill, "mob");
+        let online = server.online_player_ids();
+        let _ = kill_service.record_event_shared(player, QuestKind::Kill, "mob", &online);
     });
-    ctx.subscribe::<PlayerChangedWorldEvent>(EventPriority::Normal, move |event, _server| {
+    ctx.subscribe::<PlayerChangedWorldEvent>(EventPriority::Normal, move |event, server| {
         let target = event.to.as_str().to_owned();
-        let _ = service.record_event(event.player, QuestKind::Visit, &target);
+        let online = server.online_player_ids();
+        let _ = service.record_event_shared(event.player, QuestKind::Visit, &target, &online);
     });
 }
-
 impl Plugin for SunriseQuestsPlugin {
     fn meta(&self) -> &PluginMeta {
         &self.meta
@@ -1177,12 +1819,14 @@ impl Plugin for SunriseQuestsPlugin {
         }
         register_commands(ctx, Arc::clone(&self.service))?;
         register_events(ctx, Arc::clone(&self.service));
+        let _ = placeholders::install_papi_expansion(ctx.server(), Arc::clone(&self.service));
         ctx.register_service(Arc::clone(&self.service))?;
         ctx.logger().info(PLUGIN_NAME, "enabled");
         Ok(())
     }
 
     fn on_disable(&mut self, ctx: &mut PluginContext<'_>) -> SdkResult<()> {
+        let _ = placeholders::unregister_papi_expansion(ctx.server());
         let persist_result = {
             let store = ctx.config();
             self.service.persist_config(&store)
@@ -1478,6 +2122,7 @@ mod tests {
                 reward_xp: 5,
             }],
             payout_enabled: false,
+            ..QuestsConfig::default()
         };
         ok(save_config(&store, &config));
         assert_eq!(ok(load_config(&store)), config);
@@ -1549,6 +2194,157 @@ mod tests {
         assert_eq!(quests.len(), 1);
         assert_eq!(quests[0].progress, 1);
         assert!(manager.disable_plugin(PLUGIN_NAME, &mut host).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chains_prerequisites_and_cooldowns() {
+        let now = Arc::new(AtomicU64::new(0));
+        let clock_now = Arc::clone(&now);
+        let service = QuestsService::with_clock(Arc::new(move || clock_now.load(Ordering::SeqCst)));
+        ok(service.register_quest(QuestDefinition {
+            amount: 1,
+            ..definition("step1", QuestKind::Break, QuestPeriod::Daily)
+        }));
+        ok(service.register_quest(QuestDefinition {
+            amount: 1,
+            ..definition("step2", QuestKind::Break, QuestPeriod::Daily)
+        }));
+        ok(service.register_quest(QuestDefinition {
+            amount: 1,
+            ..definition("locked", QuestKind::Break, QuestPeriod::Daily)
+        }));
+        ok(service.register_chain(QuestChainDefinition {
+            id: "chain".to_owned(),
+            name: "Chain".to_owned(),
+            steps: vec!["step1".to_owned(), "step2".to_owned()],
+            reward_coins: 100,
+            reward_xp: 50,
+        }));
+        service.set_prerequisites("locked", vec!["step2".to_owned()]);
+        service.set_cooldown_ms("step1", 5_000);
+        let player = PlayerId::new(50);
+        // step2 and locked cannot progress before prerequisites.
+        service.record_event(player, QuestKind::Break, "stone");
+        let views = service.quests_for(player);
+        let step2 = views.iter().find(|quest| quest.id == "step2");
+        assert!(step2.is_some_and(|quest| quest.progress == 0));
+        let locked = views.iter().find(|quest| quest.id == "locked");
+        assert!(locked.is_some_and(|quest| quest.progress == 0));
+        ok(service.claim(player, "step1"));
+        assert_eq!(
+            service.claim(player, "step1").unwrap_err_ok(),
+            QuestError::OnCooldown(5_000)
+        );
+        now.store(5_000, Ordering::SeqCst);
+        service.record_event(player, QuestKind::Break, "stone");
+        let reward = ok(service.claim(player, "step2"));
+        assert_eq!(reward.chain_id.as_deref(), Some("chain"));
+        assert_eq!(reward.coins, 150);
+        assert_eq!(reward.xp, 75);
+        assert!(service.chain_progress(player)[0].completed);
+        assert_eq!(service.panel_snapshot().chain_completions, 1);
+        assert_eq!(service.completed_quest_count(player), 2);
+    }
+
+    #[test]
+    fn rotating_daily_and_weekly_quests() {
+        let now = Arc::new(AtomicU64::new(0));
+        let clock_now = Arc::clone(&now);
+        let service = QuestsService::with_clock(Arc::new(move || clock_now.load(Ordering::SeqCst)));
+        for id in ["d1", "d2", "d3"] {
+            ok(service.register_quest(QuestDefinition {
+                amount: 1,
+                ..definition(id, QuestKind::Break, QuestPeriod::Daily)
+            }));
+        }
+        ok(service.register_quest(QuestDefinition {
+            amount: 1,
+            ..definition("w1", QuestKind::Break, QuestPeriod::Weekly)
+        }));
+        service.set_rotation(
+            QuestPeriod::Daily,
+            vec!["d1".to_owned(), "d2".to_owned(), "d3".to_owned()],
+            1,
+        );
+        let player = PlayerId::new(51);
+        let day0: Vec<String> = service
+            .quests_for(player)
+            .into_iter()
+            .map(|q| q.id)
+            .collect();
+        assert_eq!(day0, vec!["d1".to_owned(), "w1".to_owned()]);
+        now.store(DAY_MS, Ordering::SeqCst);
+        let day1: Vec<String> = service
+            .quests_for(player)
+            .into_iter()
+            .map(|q| q.id)
+            .collect();
+        assert_eq!(day1, vec!["d2".to_owned(), "w1".to_owned()]);
+        assert_eq!(
+            service.claim(player, "d1").unwrap_err_ok(),
+            QuestError::QuestNotActive
+        );
+    }
+
+    #[test]
+    fn shared_party_progress_and_management() {
+        let service = QuestsService::new();
+        ok(service.register_quest(definition("mine", QuestKind::Break, QuestPeriod::Daily)));
+        let leader = PlayerId::new(60);
+        let member = PlayerId::new(61);
+        let outsider = PlayerId::new(62);
+        ok(service.create_party(leader));
+        ok(service.join_party(leader, member));
+        assert_eq!(service.party_members(leader), vec![leader, member]);
+        assert_eq!(
+            service.create_party(leader),
+            Err(QuestError::AlreadyInParty)
+        );
+        let results = service.record_event_shared(
+            leader,
+            QuestKind::Break,
+            "stone",
+            &[leader, member, outsider],
+        );
+        assert_eq!(results.len(), 2);
+        assert_eq!(service.quests_for(member)[0].progress, 1);
+        assert_eq!(service.quests_for(outsider)[0].progress, 0);
+        assert_eq!(service.panel_snapshot().party_progress_shared, 1);
+        assert!(service.leave_party(leader));
+        assert_eq!(service.party_of(member), Some(member));
+    }
+
+    #[test]
+    fn crash_restart_restores_chains_parties_and_rotation() {
+        let dir = temp_data_dir("restart_chains");
+        let service = QuestsService::new();
+        service.set_data_dir(dir.clone());
+        ok(service.register_quest(QuestDefinition {
+            amount: 1,
+            ..definition("step1", QuestKind::Break, QuestPeriod::Daily)
+        }));
+        ok(service.register_chain(QuestChainDefinition {
+            id: "chain".to_owned(),
+            name: "Chain".to_owned(),
+            steps: vec!["step1".to_owned()],
+            reward_coins: 10,
+            reward_xp: 5,
+        }));
+        service.set_rotation(QuestPeriod::Daily, vec!["step1".to_owned()], 1);
+        let player = PlayerId::new(70);
+        let member = PlayerId::new(71);
+        ok(service.create_party(player));
+        ok(service.join_party(player, member));
+        service.record_event(player, QuestKind::Break, "stone");
+        ok(service.claim(player, "step1"));
+        ok(service.persist_state());
+        let restarted = QuestsService::new();
+        restarted.set_data_dir(dir.clone());
+        assert!(ok(restarted.load_state()));
+        assert_eq!(restarted.party_members(player), vec![player, member]);
+        assert_eq!(restarted.completed_quest_count(player), 1);
+        assert!(restarted.chain_progress(player)[0].completed);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

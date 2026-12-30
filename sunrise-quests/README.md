@@ -10,8 +10,9 @@ the Sunrise SDK.
 
 ## Overview
 
-Daily and weekly quests (break/kill/craft/visit) with per-player progress, automatic period reset,
-rewards, and `/quests`.
+Daily and weekly quests (break/kill/craft/visit) with multi-step quest chains, prerequisites and
+cooldowns, rotating daily/weekly pools, shared party progression, `/quests`, `/questparty`, and PAPI
+placeholders (`%quests_*%`).
 
 ## Building and testing
 

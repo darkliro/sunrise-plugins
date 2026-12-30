@@ -11,7 +11,9 @@ the Sunrise SDK.
 ## Overview
 
 RPG skills (Mining, Woodcutting, Combat, Archery, Herbalism, Fishing) with XP curves, levels,
-active and passive perks, `/skills` and `/mctop`.
+active and passive perks, active abilities (Super Breaker, Tree Feller, Giga Drill, Berserk) with
+cooldowns, XP-sharing parties, `/skills`, `/party` and `/mctop` leaderboards, and PAPI placeholders
+(`%skills_*%`).
 
 ## Building and testing
 

@@ -1,11 +1,12 @@
 #![forbid(unsafe_code)]
 //! `sunrise-skills`: RPG skills with XP curves, levels, and active/passive perks.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use sunrise_plugin_sdk::admin_panel::{PanelDescriptor, PanelWidget};
@@ -16,6 +17,7 @@ use sunrise_plugin_sdk::config::ConfigStore;
 use sunrise_plugin_sdk::error::SdkResult;
 use sunrise_plugin_sdk::event::EventPriority;
 use sunrise_plugin_sdk::events::block::BlockBreakEvent;
+use sunrise_plugin_sdk::events::entity::EntityDamageByEntityEvent;
 use sunrise_plugin_sdk::events::inventory::CraftItemEvent;
 use sunrise_plugin_sdk::identity::PlayerId;
 use sunrise_plugin_sdk::plugin::{ApiVersion, CommandResult, PluginMeta};
@@ -30,6 +32,9 @@ pub const MAX_LEVEL: u32 = 100;
 pub const MAX_GRANT_XP: u64 = 10_000;
 pub const MAX_TOTAL_XP: u64 = 1_000_000_000_000;
 pub const SKILLS_PREFIX: &str = "[Skills]";
+pub const MAX_PARTY_SIZE: usize = 8;
+
+mod placeholders;
 
 mod storage;
 use crate::storage::{atomic_write, confined_read_path, confined_write_path};
@@ -39,6 +44,8 @@ use crate::storage::{atomic_write, confined_read_path, confined_write_path};
 pub struct SkillsConfig {
     pub xp_multiplier_percent: u64,
     pub perk_bonus_enabled: bool,
+    pub abilities_enabled: bool,
+    pub party_share_percent: u64,
 }
 
 impl Default for SkillsConfig {
@@ -46,6 +53,8 @@ impl Default for SkillsConfig {
         Self {
             xp_multiplier_percent: 100,
             perk_bonus_enabled: true,
+            abilities_enabled: true,
+            party_share_percent: 25,
         }
     }
 }
@@ -54,6 +63,7 @@ impl SkillsConfig {
     #[must_use]
     pub fn normalized(mut self) -> Self {
         self.xp_multiplier_percent = self.xp_multiplier_percent.clamp(1, 1_000);
+        self.party_share_percent = self.party_share_percent.min(100);
         self
     }
 }
@@ -143,6 +153,13 @@ pub enum SkillError {
     ZeroXp,
     XpTooLarge,
     InvalidAmount,
+    UnknownAbility,
+    AbilityLocked,
+    AbilityOnCooldown(u64),
+    AbilitiesDisabled,
+    AlreadyInParty,
+    NotInParty,
+    PartyFull,
 }
 
 impl fmt::Display for SkillError {
@@ -152,11 +169,142 @@ impl fmt::Display for SkillError {
             Self::ZeroXp => f.write_str("xp grant must be greater than zero"),
             Self::XpTooLarge => write!(f, "xp grant exceeds {MAX_GRANT_XP} per call"),
             Self::InvalidAmount => f.write_str("xp amount must be a positive integer"),
+            Self::UnknownAbility => f.write_str("unknown ability"),
+            Self::AbilityLocked => f.write_str("ability is locked at your current skill level"),
+            Self::AbilityOnCooldown(remaining) => {
+                write!(f, "ability is on cooldown for {} ms", remaining)
+            }
+            Self::AbilitiesDisabled => f.write_str("active abilities are disabled"),
+            Self::AlreadyInParty => f.write_str("player is already in a party"),
+            Self::NotInParty => f.write_str("player is not in a party"),
+            Self::PartyFull => f.write_str("party is full"),
         }
     }
 }
 
 impl std::error::Error for SkillError {}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActiveAbility {
+    SuperBreaker,
+    TreeFeller,
+    GigaDrill,
+    Berserk,
+}
+
+impl ActiveAbility {
+    pub const ALL: [ActiveAbility; 4] = [
+        Self::SuperBreaker,
+        Self::TreeFeller,
+        Self::GigaDrill,
+        Self::Berserk,
+    ];
+
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::SuperBreaker => "Super Breaker",
+            Self::TreeFeller => "Tree Feller",
+            Self::GigaDrill => "Giga Drill",
+            Self::Berserk => "Berserk",
+        }
+    }
+
+    #[must_use]
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::SuperBreaker => "super_breaker",
+            Self::TreeFeller => "tree_feller",
+            Self::GigaDrill => "giga_drill",
+            Self::Berserk => "berserk",
+        }
+    }
+
+    #[must_use]
+    pub const fn skill(self) -> Skill {
+        match self {
+            Self::SuperBreaker | Self::GigaDrill => Skill::Mining,
+            Self::TreeFeller => Skill::Woodcutting,
+            Self::Berserk => Skill::Combat,
+        }
+    }
+
+    #[must_use]
+    pub const fn required_level(self) -> u32 {
+        match self {
+            Self::SuperBreaker => 10,
+            Self::TreeFeller => 10,
+            Self::GigaDrill => 20,
+            Self::Berserk => 15,
+        }
+    }
+
+    #[must_use]
+    pub const fn cooldown_ms(self) -> u64 {
+        match self {
+            Self::SuperBreaker => 60_000,
+            Self::TreeFeller => 90_000,
+            Self::GigaDrill => 120_000,
+            Self::Berserk => 120_000,
+        }
+    }
+
+    #[must_use]
+    pub const fn duration_ms(self) -> u64 {
+        match self {
+            Self::SuperBreaker => 10_000,
+            Self::TreeFeller => 15_000,
+            Self::GigaDrill => 15_000,
+            Self::Berserk => 10_000,
+        }
+    }
+
+    #[must_use]
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::SuperBreaker => "Double Mining XP while active",
+            Self::TreeFeller => "Fell connected logs while active",
+            Self::GigaDrill => "Break a 3x3 mining area while active",
+            Self::Berserk => "Deal 50% more melee damage while active",
+        }
+    }
+}
+
+impl FromStr for ActiveAbility {
+    type Err = SkillError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        match raw.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+            "super_breaker" | "superbreaker" | "breaker" => Ok(Self::SuperBreaker),
+            "tree_feller" | "treefeller" | "feller" => Ok(Self::TreeFeller),
+            "giga_drill" | "gigadrill" | "drill" => Ok(Self::GigaDrill),
+            "berserk" => Ok(Self::Berserk),
+            _ => Err(SkillError::UnknownAbility),
+        }
+    }
+}
+
+impl fmt::Display for ActiveAbility {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct AbilityActivation {
+    pub ability: ActiveAbility,
+    pub expires_at_ms: u64,
+    pub cooldown_until_ms: u64,
+}
+
+#[must_use]
+pub fn system_clock_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
 
 /// XP required to advance from `level` to `level + 1`.
 #[must_use]
@@ -370,6 +518,9 @@ pub struct SkillPanelSnapshot {
     pub highest_level: u32,
     pub per_skill_xp: BTreeMap<Skill, u64>,
     pub perks_active: usize,
+    pub abilities_activated: u64,
+    pub party_xp_shared: u64,
+    pub parties: usize,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -382,6 +533,16 @@ struct StoredState {
     total_grants: u64,
     #[serde(default)]
     level_ups: u64,
+    #[serde(default)]
+    last_used: BTreeMap<PlayerId, BTreeMap<ActiveAbility, u64>>,
+    #[serde(default)]
+    active_until: BTreeMap<PlayerId, BTreeMap<ActiveAbility, u64>>,
+    #[serde(default)]
+    parties: BTreeMap<PlayerId, BTreeSet<PlayerId>>,
+    #[serde(default)]
+    abilities_activated: u64,
+    #[serde(default)]
+    party_xp_shared: u64,
 }
 
 struct SkillsState {
@@ -390,6 +551,13 @@ struct SkillsState {
     level_ups: u64,
     xp_multiplier_percent: u64,
     perk_bonus_enabled: bool,
+    abilities_enabled: bool,
+    party_share_percent: u64,
+    last_used: BTreeMap<PlayerId, BTreeMap<ActiveAbility, u64>>,
+    active_until: BTreeMap<PlayerId, BTreeMap<ActiveAbility, u64>>,
+    parties: BTreeMap<PlayerId, BTreeSet<PlayerId>>,
+    abilities_activated: u64,
+    party_xp_shared: u64,
     revision: u64,
 }
 
@@ -398,11 +566,17 @@ pub struct SkillsService {
     data_dir: Mutex<Option<PathBuf>>,
     write_lock: Arc<Mutex<()>>,
     last_written_revision: Arc<Mutex<u64>>,
+    clock: Arc<dyn Fn() -> u64 + Send + Sync>,
 }
 
 impl SkillsService {
     #[must_use]
     pub fn new() -> Self {
+        Self::with_clock(Arc::new(system_clock_millis))
+    }
+
+    #[must_use]
+    pub fn with_clock(clock: Arc<dyn Fn() -> u64 + Send + Sync>) -> Self {
         let config = SkillsConfig::default();
         Self {
             state: Mutex::new(SkillsState {
@@ -411,12 +585,29 @@ impl SkillsService {
                 level_ups: 0,
                 xp_multiplier_percent: config.xp_multiplier_percent,
                 perk_bonus_enabled: config.perk_bonus_enabled,
+                abilities_enabled: config.abilities_enabled,
+                party_share_percent: config.party_share_percent,
+                last_used: BTreeMap::new(),
+                active_until: BTreeMap::new(),
+                parties: BTreeMap::new(),
+                abilities_activated: 0,
+                party_xp_shared: 0,
                 revision: 0,
             }),
             data_dir: Mutex::new(None),
             write_lock: Arc::new(Mutex::new(())),
             last_written_revision: Arc::new(Mutex::new(0)),
+            clock,
         }
+    }
+
+    fn now(&self) -> u64 {
+        (self.clock)()
+    }
+
+    #[must_use]
+    pub fn current_time_ms(&self) -> u64 {
+        self.now()
     }
 
     pub fn set_data_dir(&self, dir: PathBuf) {
@@ -433,6 +624,8 @@ impl SkillsService {
         SkillsConfig {
             xp_multiplier_percent: state.xp_multiplier_percent,
             perk_bonus_enabled: state.perk_bonus_enabled,
+            abilities_enabled: state.abilities_enabled,
+            party_share_percent: state.party_share_percent,
         }
         .normalized()
     }
@@ -442,6 +635,8 @@ impl SkillsService {
         let mut state = self.lock();
         state.xp_multiplier_percent = config.xp_multiplier_percent;
         state.perk_bonus_enabled = config.perk_bonus_enabled;
+        state.abilities_enabled = config.abilities_enabled;
+        state.party_share_percent = config.party_share_percent;
         state.revision = state.revision.saturating_add(1);
     }
 
@@ -470,6 +665,11 @@ impl SkillsService {
                 players: state.players.clone(),
                 total_grants: state.total_grants,
                 level_ups: state.level_ups,
+                last_used: state.last_used.clone(),
+                active_until: state.active_until.clone(),
+                parties: state.parties.clone(),
+                abilities_activated: state.abilities_activated,
+                party_xp_shared: state.party_xp_shared,
             },
         ))
     }
@@ -510,9 +710,19 @@ impl SkillsService {
             }
         }
         let mut state = self.lock();
+        let parties: BTreeMap<PlayerId, BTreeSet<PlayerId>> = stored
+            .parties
+            .into_iter()
+            .filter(|(leader, members)| !members.is_empty() && members.contains(leader))
+            .collect();
         state.players = players;
         state.total_grants = stored.total_grants;
         state.level_ups = stored.level_ups;
+        state.last_used = stored.last_used;
+        state.active_until = stored.active_until;
+        state.parties = parties;
+        state.abilities_activated = stored.abilities_activated;
+        state.party_xp_shared = stored.party_xp_shared;
         state.revision = state.revision.saturating_add(1);
         Ok(true)
     }
@@ -684,6 +894,19 @@ impl SkillsService {
 
     /// Applies config multiplier and passive perk bonus, then grants the resulting XP.
     pub fn hook_xp(&self, player: PlayerId, skill: Skill, base_xp: u64) -> Option<SkillProgress> {
+        let now = self.now();
+        self.hook_xp_scaled(player, skill, base_xp, 100, now)
+    }
+
+    /// Applies an extra ability multiplier (percent) on top of config and passive bonuses.
+    pub fn hook_xp_scaled(
+        &self,
+        player: PlayerId,
+        skill: Skill,
+        base_xp: u64,
+        extra_percent: u64,
+        _now_ms: u64,
+    ) -> Option<SkillProgress> {
         if base_xp == 0 {
             return None;
         }
@@ -706,10 +929,263 @@ impl SkillsService {
         };
         let numerator = base_xp
             .saturating_mul(multiplier)
+            .saturating_mul(extra_percent.max(1))
             .saturating_mul(100 + bonus);
-        let scaled = numerator.saturating_add(9_999) / 10_000;
+        let scaled = numerator.saturating_add(999_999) / 1_000_000;
         let amount = scaled.clamp(1, MAX_GRANT_XP);
         self.grant_xp(player, skill, amount).ok()
+    }
+
+    pub fn activate_ability(
+        &self,
+        player: PlayerId,
+        ability: ActiveAbility,
+        now_ms: u64,
+    ) -> Result<AbilityActivation, SkillError> {
+        let activation = {
+            let mut state = self.lock();
+            if !state.abilities_enabled {
+                return Err(SkillError::AbilitiesDisabled);
+            }
+            let xp = state
+                .players
+                .get(&player)
+                .and_then(|skills| skills.get(&ability.skill()))
+                .copied()
+                .unwrap_or(0);
+            let (level, _) = level_from_xp(xp);
+            if level < ability.required_level() {
+                return Err(SkillError::AbilityLocked);
+            }
+            if let Some(last) = state
+                .last_used
+                .get(&player)
+                .and_then(|map| map.get(&ability))
+                .copied()
+            {
+                let cooldown_until = last.saturating_add(ability.cooldown_ms());
+                if now_ms < cooldown_until {
+                    return Err(SkillError::AbilityOnCooldown(
+                        cooldown_until.saturating_sub(now_ms),
+                    ));
+                }
+            }
+            let cooldown_until = now_ms.saturating_add(ability.cooldown_ms());
+            let expires_at = now_ms.saturating_add(ability.duration_ms());
+            state
+                .last_used
+                .entry(player)
+                .or_default()
+                .insert(ability, now_ms);
+            state
+                .active_until
+                .entry(player)
+                .or_default()
+                .insert(ability, expires_at);
+            state.abilities_activated = state.abilities_activated.saturating_add(1);
+            state.revision = state.revision.saturating_add(1);
+            AbilityActivation {
+                ability,
+                expires_at_ms: expires_at,
+                cooldown_until_ms: cooldown_until,
+            }
+        };
+        self.persist_state_async();
+        Ok(activation)
+    }
+
+    pub fn activate_ability_now(
+        &self,
+        player: PlayerId,
+        ability: ActiveAbility,
+    ) -> Result<AbilityActivation, SkillError> {
+        let now = self.now();
+        self.activate_ability(player, ability, now)
+    }
+
+    #[must_use]
+    pub fn is_ability_active(&self, player: PlayerId, ability: ActiveAbility, now_ms: u64) -> bool {
+        let state = self.lock();
+        state.abilities_enabled
+            && state
+                .active_until
+                .get(&player)
+                .and_then(|map| map.get(&ability))
+                .is_some_and(|until| now_ms < *until)
+    }
+
+    #[must_use]
+    pub fn ability_cooldown_remaining(
+        &self,
+        player: PlayerId,
+        ability: ActiveAbility,
+        now_ms: u64,
+    ) -> u64 {
+        let state = self.lock();
+        let last = state
+            .last_used
+            .get(&player)
+            .and_then(|map| map.get(&ability))
+            .copied()
+            .unwrap_or(0);
+        last.saturating_add(ability.cooldown_ms())
+            .saturating_sub(now_ms)
+    }
+
+    #[must_use]
+    pub fn active_abilities(&self, player: PlayerId, now_ms: u64) -> Vec<ActiveAbility> {
+        let state = self.lock();
+        if !state.abilities_enabled {
+            return Vec::new();
+        }
+        ActiveAbility::ALL
+            .into_iter()
+            .filter(|ability| {
+                state
+                    .active_until
+                    .get(&player)
+                    .and_then(|map| map.get(ability))
+                    .is_some_and(|until| now_ms < *until)
+            })
+            .collect()
+    }
+
+    /// Shares a percentage of the XP event with online party members.
+    pub fn share_party_xp(
+        &self,
+        player: PlayerId,
+        skill: Skill,
+        base_xp: u64,
+        online: &[PlayerId],
+        now_ms: u64,
+    ) -> Vec<(PlayerId, SkillProgress)> {
+        let _ = now_ms;
+        if base_xp == 0 {
+            return Vec::new();
+        }
+        let recipients: Vec<PlayerId> = {
+            let state = self.lock();
+            let percent = state.party_share_percent;
+            if percent == 0 {
+                return Vec::new();
+            }
+            let Some(leader) = Self::party_of_locked(&state, player) else {
+                return Vec::new();
+            };
+            let Some(members) = state.parties.get(&leader) else {
+                return Vec::new();
+            };
+            members
+                .iter()
+                .copied()
+                .filter(|member| *member != player && online.contains(member))
+                .collect()
+        };
+        let percent = self.lock().party_share_percent;
+        if percent == 0 {
+            return Vec::new();
+        }
+        let share = (base_xp.saturating_mul(percent) / 100).max(1);
+        let mut granted = Vec::new();
+        for member in recipients {
+            if let Ok(progress) = self.grant_xp(member, skill, share.min(MAX_GRANT_XP)) {
+                granted.push((member, progress));
+            }
+        }
+        if !granted.is_empty() {
+            let mut state = self.lock();
+            state.party_xp_shared = state
+                .party_xp_shared
+                .saturating_add(u64::try_from(granted.len()).unwrap_or(u64::MAX));
+            state.revision = state.revision.saturating_add(1);
+            drop(state);
+            self.persist_state_async();
+        }
+        granted
+    }
+
+    fn party_of_locked(state: &SkillsState, player: PlayerId) -> Option<PlayerId> {
+        state
+            .parties
+            .iter()
+            .find(|(_, members)| members.contains(&player))
+            .map(|(leader, _)| *leader)
+    }
+
+    #[must_use]
+    pub fn party_of(&self, player: PlayerId) -> Option<PlayerId> {
+        let state = self.lock();
+        Self::party_of_locked(&state, player)
+    }
+
+    #[must_use]
+    pub fn party_members(&self, player: PlayerId) -> Vec<PlayerId> {
+        let state = self.lock();
+        Self::party_of_locked(&state, player)
+            .and_then(|leader| state.parties.get(&leader))
+            .map(|members| members.iter().copied().collect())
+            .unwrap_or_default()
+    }
+
+    pub fn create_party(&self, leader: PlayerId) -> Result<(), SkillError> {
+        {
+            let mut state = self.lock();
+            if Self::party_of_locked(&state, leader).is_some() {
+                return Err(SkillError::AlreadyInParty);
+            }
+            let mut members = BTreeSet::new();
+            members.insert(leader);
+            state.parties.insert(leader, members);
+            state.revision = state.revision.saturating_add(1);
+        }
+        self.persist_state_async();
+        Ok(())
+    }
+
+    pub fn join_party(&self, leader: PlayerId, member: PlayerId) -> Result<(), SkillError> {
+        {
+            let mut state = self.lock();
+            if member == leader {
+                return Err(SkillError::AlreadyInParty);
+            }
+            if Self::party_of_locked(&state, member).is_some() {
+                return Err(SkillError::AlreadyInParty);
+            }
+            let Some(members) = state.parties.get_mut(&leader) else {
+                return Err(SkillError::NotInParty);
+            };
+            if members.len() >= MAX_PARTY_SIZE {
+                return Err(SkillError::PartyFull);
+            }
+            members.insert(member);
+            state.revision = state.revision.saturating_add(1);
+        }
+        self.persist_state_async();
+        Ok(())
+    }
+
+    pub fn leave_party(&self, player: PlayerId) -> bool {
+        let removed = {
+            let mut state = self.lock();
+            let Some(leader) = Self::party_of_locked(&state, player) else {
+                return false;
+            };
+            let Some(members) = state.parties.get_mut(&leader) else {
+                return false;
+            };
+            members.remove(&player);
+            if members.is_empty() {
+                state.parties.remove(&leader);
+            } else if leader == player {
+                let new_leader = members.iter().next().copied().unwrap_or(player);
+                let remaining = state.parties.remove(&leader).unwrap_or_default();
+                state.parties.insert(new_leader, remaining);
+            }
+            state.revision = state.revision.saturating_add(1);
+            true
+        };
+        self.persist_state_async();
+        removed
     }
 
     #[must_use]
@@ -801,6 +1277,9 @@ impl SkillsService {
             highest_level,
             per_skill_xp,
             perks_active,
+            abilities_activated: state.abilities_activated,
+            party_xp_shared: state.party_xp_shared,
+            parties: state.parties.len(),
         }
     }
 
@@ -892,19 +1371,84 @@ fn handle_skills_command(
         sink.send_message(&message);
         return CommandResult::Error(message);
     };
-    let progress = service.player_skills(player);
-    let summary: Vec<String> = progress
-        .skills
-        .iter()
-        .map(|(skill, entry)| format!("{} lvl {} ({} xp)", skill.name(), entry.level, entry.xp))
-        .collect();
-    let message = format!(
-        "{SKILLS_PREFIX} Total level {} | {}",
-        progress.total_level,
-        summary.join(", ")
-    );
-    sink.send_message(&message);
-    CommandResult::Ok(Some(message))
+    let now = service.current_time_ms();
+    match ctx.args.first().map(String::as_str) {
+        None => {
+            let progress = service.player_skills(player);
+            let summary: Vec<String> = progress
+                .skills
+                .iter()
+                .map(|(skill, entry)| {
+                    format!("{} lvl {} ({} xp)", skill.name(), entry.level, entry.xp)
+                })
+                .collect();
+            let message = format!(
+                "{SKILLS_PREFIX} Total level {} | {}",
+                progress.total_level,
+                summary.join(", ")
+            );
+            sink.send_message(&message);
+            CommandResult::Ok(Some(message))
+        }
+        Some("abilities") => {
+            let progress = service.player_skills(player);
+            let lines: Vec<String> = ActiveAbility::ALL
+                .iter()
+                .map(|ability| {
+                    let level = progress.skills[&ability.skill()].level;
+                    let state = if service.is_ability_active(player, *ability, now) {
+                        "active".to_owned()
+                    } else {
+                        let remaining = service.ability_cooldown_remaining(player, *ability, now);
+                        if remaining > 0 {
+                            format!("cooldown {}ms", remaining)
+                        } else if level < ability.required_level() {
+                            format!("locked lvl {}", ability.required_level())
+                        } else {
+                            "ready".to_owned()
+                        }
+                    };
+                    format!("{} ({})", ability.name(), state)
+                })
+                .collect();
+            let message = format!("{SKILLS_PREFIX} Abilities: {}", lines.join(", "));
+            sink.send_message(&message);
+            CommandResult::Ok(Some(message))
+        }
+        Some("ability") | Some("use") => {
+            let Some(raw) = ctx.args.get(1) else {
+                return CommandResult::Usage("/skills ability <name>".to_owned());
+            };
+            let ability = match raw.parse::<ActiveAbility>() {
+                Ok(ability) => ability,
+                Err(err) => {
+                    let message = format!("{SKILLS_PREFIX} {err}");
+                    sink.send_message(&message);
+                    return CommandResult::Error(message);
+                }
+            };
+            match service.activate_ability(player, ability, now) {
+                Ok(activation) => {
+                    let message = format!(
+                        "{SKILLS_PREFIX} Activated {} until {} (cooldown ready at {}).",
+                        activation.ability, activation.expires_at_ms, activation.cooldown_until_ms
+                    );
+                    sink.send_message(&message);
+                    CommandResult::Ok(Some(message))
+                }
+                Err(err) => {
+                    let message = format!("{SKILLS_PREFIX} {err}");
+                    sink.send_message(&message);
+                    CommandResult::Error(message)
+                }
+            }
+        }
+        Some(other) => {
+            let message = format!("{SKILLS_PREFIX} Unknown subcommand '{other}'.");
+            sink.send_message(&message);
+            CommandResult::Usage(message)
+        }
+    }
 }
 
 fn handle_mctop_command(
@@ -1078,14 +1622,98 @@ fn handle_skills_admin_command(
     }
 }
 
+fn handle_party_command(
+    service: &SkillsService,
+    ctx: &CommandContext<'_>,
+    server: &mut dyn sunrise_plugin_sdk::prelude::ServerContext,
+    sink: &mut dyn sunrise_plugin_sdk::actor::MessageSink,
+) -> CommandResult {
+    let Some(player) = ctx.actor.player_id() else {
+        let message = format!("{SKILLS_PREFIX} Player-only command.");
+        sink.send_message(&message);
+        return CommandResult::Error(message);
+    };
+    let result = match ctx.args.first().map(String::as_str) {
+        None | Some("info") => {
+            let members = service.party_members(player);
+            let message = if members.is_empty() {
+                format!("{SKILLS_PREFIX} You are not in a party.")
+            } else {
+                let names: Vec<String> = members.iter().map(ToString::to_string).collect();
+                format!("{SKILLS_PREFIX} Party members: {}", names.join(", "))
+            };
+            sink.send_message(&message);
+            return CommandResult::Ok(Some(message));
+        }
+        Some("create") => service
+            .create_party(player)
+            .map(|()| format!("{SKILLS_PREFIX} Party created.")),
+        Some("join") => {
+            let Some(raw) = ctx.args.get(1) else {
+                return CommandResult::Usage("/party join <player>".to_owned());
+            };
+            let Some(target) = resolve_player(server, raw) else {
+                let message = format!("{SKILLS_PREFIX} Unknown player '{raw}'.");
+                sink.send_message(&message);
+                return CommandResult::Error(message);
+            };
+            let leader = service.party_of(target).unwrap_or(target);
+            service
+                .join_party(leader, player)
+                .map(|()| format!("{SKILLS_PREFIX} Joined the party of {leader}."))
+        }
+        Some("leave") => {
+            if service.leave_party(player) {
+                Ok(format!("{SKILLS_PREFIX} Left your party."))
+            } else {
+                Err(SkillError::NotInParty)
+            }
+        }
+        Some(other) => {
+            let message = format!("{SKILLS_PREFIX} Unknown subcommand '{other}'.");
+            sink.send_message(&message);
+            return CommandResult::Usage(message);
+        }
+    };
+    match result {
+        Ok(message) => {
+            sink.send_message(&message);
+            CommandResult::Ok(Some(message))
+        }
+        Err(err) => {
+            let message = format!("{SKILLS_PREFIX} {err}");
+            sink.send_message(&message);
+            CommandResult::Error(message)
+        }
+    }
+}
+
 fn register_commands(ctx: &mut PluginContext<'_>, service: Arc<SkillsService>) -> SdkResult<()> {
     let skills_service = Arc::clone(&service);
     ctx.register_command(
         CommandSpec::new("skills")
-            .description("Show your RPG skill levels")
-            .usage("/skills"),
+            .description("Show your RPG skill levels and active abilities")
+            .usage("/skills [abilities|ability <name>]")
+            .subcommand(CommandSpec::new("abilities"))
+            .subcommand(CommandSpec::new("ability").arg(ArgSpec::required("ability"))),
         Box::new(move |command_ctx, _server, sink| {
             handle_skills_command(&skills_service, command_ctx, sink)
+        }),
+    )?;
+    let party_service = Arc::clone(&service);
+    ctx.register_command(
+        CommandSpec::new("party")
+            .description("Manage your XP-sharing party")
+            .usage("/party <create|join|leave|info>")
+            .subcommand(CommandSpec::new("create"))
+            .subcommand(
+                CommandSpec::new("join")
+                    .arg(ArgSpec::required("player").with_type(ArgumentType::Word)),
+            )
+            .subcommand(CommandSpec::new("leave"))
+            .subcommand(CommandSpec::new("info")),
+        Box::new(move |command_ctx, server, sink| {
+            handle_party_command(&party_service, command_ctx, server, sink)
         }),
     )?;
     let top_service = Arc::clone(&service);
@@ -1129,19 +1757,132 @@ fn register_commands(ctx: &mut PluginContext<'_>, service: Arc<SkillsService>) -
     Ok(())
 }
 
+fn tree_feller_targets(
+    server: &mut dyn sunrise_plugin_sdk::prelude::ServerContext,
+    world: &sunrise_plugin_sdk::identity::WorldId,
+    origin: sunrise_plugin_sdk::spatial::BlockPos,
+) -> Vec<sunrise_plugin_sdk::spatial::BlockPos> {
+    let mut targets = Vec::new();
+    let _ = server.with_world(world, &mut |world| {
+        let mut visited = BTreeSet::new();
+        let mut queue = std::collections::VecDeque::new();
+        visited.insert((origin.x, origin.y, origin.z));
+        queue.push_back(origin);
+        while let Some(pos) = queue.pop_front() {
+            if targets.len() >= 16 {
+                break;
+            }
+            for (dx, dy, dz) in [
+                (1, 0, 0),
+                (-1, 0, 0),
+                (0, 1, 0),
+                (0, -1, 0),
+                (0, 0, 1),
+                (0, 0, -1),
+            ] {
+                let next = pos.offset(dx, dy, dz);
+                if !visited.insert((next.x, next.y, next.z)) {
+                    continue;
+                }
+                let key = world
+                    .get_block(next)
+                    .material
+                    .key()
+                    .key()
+                    .to_ascii_lowercase();
+                if key.ends_with("_log") || key.ends_with("_wood") || key.ends_with("_stem") {
+                    if world
+                        .set_block(next, sunrise_plugin_sdk::world::BlockState::air())
+                        .is_ok()
+                    {
+                        targets.push(next);
+                    }
+                    queue.push_back(next);
+                }
+            }
+        }
+    });
+    targets
+}
+
+fn giga_drill_targets(
+    server: &mut dyn sunrise_plugin_sdk::prelude::ServerContext,
+    world: &sunrise_plugin_sdk::identity::WorldId,
+    origin: sunrise_plugin_sdk::spatial::BlockPos,
+) -> Vec<sunrise_plugin_sdk::spatial::BlockPos> {
+    let mut targets = Vec::new();
+    let _ = server.with_world(world, &mut |world| {
+        for dx in -1..=1 {
+            for dz in -1..=1 {
+                if dx == 0 && dz == 0 {
+                    continue;
+                }
+                let next = origin.offset(dx, 0, dz);
+                let key = world.get_block(next).material.key().key().to_owned();
+                if skill_for_block(&key) == Some(Skill::Mining)
+                    && world
+                        .set_block(next, sunrise_plugin_sdk::world::BlockState::air())
+                        .is_ok()
+                {
+                    targets.push(next);
+                }
+            }
+        }
+    });
+    targets
+}
+
 fn register_events(ctx: &mut PluginContext<'_>, service: Arc<SkillsService>) {
     let break_service = Arc::clone(&service);
-    ctx.subscribe::<BlockBreakEvent>(EventPriority::Normal, move |event, _server| {
+    ctx.subscribe::<BlockBreakEvent>(EventPriority::Normal, move |event, server| {
         if event.cancelled {
             return;
         }
         let key = event.block.material.key().key().to_owned();
-        if let Some(skill) = skill_for_block(&key) {
-            let base = base_xp_for_block(&key);
-            let _ = break_service.hook_xp(event.player, skill, base);
+        let Some(skill) = skill_for_block(&key) else {
+            return;
+        };
+        let base = base_xp_for_block(&key);
+        let now = break_service.current_time_ms();
+        let online = server.online_player_ids();
+        let player = event.player;
+        let mut extra_percent = 100;
+        if skill == Skill::Mining
+            && break_service.is_ability_active(player, ActiveAbility::SuperBreaker, now)
+        {
+            extra_percent = 200;
+        }
+        let tree_targets = if skill == Skill::Woodcutting
+            && break_service.is_ability_active(player, ActiveAbility::TreeFeller, now)
+        {
+            tree_feller_targets(server, &event.world, event.pos)
+        } else {
+            Vec::new()
+        };
+        let drill_targets = if skill == Skill::Mining
+            && break_service.is_ability_active(player, ActiveAbility::GigaDrill, now)
+        {
+            giga_drill_targets(server, &event.world, event.pos)
+        } else {
+            Vec::new()
+        };
+        if break_service
+            .hook_xp_scaled(player, skill, base, extra_percent, now)
+            .is_some()
+        {
+            break_service.share_party_xp(player, skill, base, &online, now);
+        }
+        for _ in tree_targets.into_iter().chain(drill_targets) {
+            if break_service
+                .hook_xp_scaled(player, skill, base, 100, now)
+                .is_some()
+            {
+                break_service.share_party_xp(player, skill, base, &online, now);
+            }
         }
     });
-    ctx.subscribe::<CraftItemEvent>(EventPriority::Normal, move |event, _server| {
+    let craft_service = Arc::clone(&service);
+    ctx.subscribe::<CraftItemEvent>(EventPriority::Normal, move |event, server| {
         if event.cancelled {
             return;
         }
@@ -1150,7 +1891,25 @@ fn register_events(ctx: &mut PluginContext<'_>, service: Arc<SkillsService>) {
         };
         let key = result.material.key().key().to_owned();
         if let Some(skill) = skill_for_crafted(&key) {
-            let _ = service.hook_xp(event.player, skill, 3);
+            let now = craft_service.current_time_ms();
+            if craft_service.hook_xp(event.player, skill, 3).is_some() {
+                let online = server.online_player_ids();
+                craft_service.share_party_xp(event.player, skill, 3, &online, now);
+            }
+        }
+    });
+    let berserk_service = Arc::clone(&service);
+    ctx.subscribe::<EntityDamageByEntityEvent>(EventPriority::Normal, move |event, server| {
+        if event.cancelled {
+            return;
+        }
+        let Some(player) = server.player_by_entity(event.damager_id) else {
+            return;
+        };
+        let now = berserk_service.current_time_ms();
+        if berserk_service.is_ability_active(player, ActiveAbility::Berserk, now) {
+            event.damage *= 1.5;
+            event.final_damage *= 1.5;
         }
     });
 }
@@ -1186,12 +1945,14 @@ impl Plugin for SunriseSkillsPlugin {
         }
         register_commands(ctx, Arc::clone(&self.service))?;
         register_events(ctx, Arc::clone(&self.service));
+        let _ = placeholders::install_papi_expansion(ctx.server(), Arc::clone(&self.service));
         ctx.register_service(Arc::clone(&self.service))?;
         ctx.logger().info(PLUGIN_NAME, "enabled");
         Ok(())
     }
 
     fn on_disable(&mut self, ctx: &mut PluginContext<'_>) -> SdkResult<()> {
+        let _ = placeholders::unregister_papi_expansion(ctx.server());
         let persist_result = {
             let store = ctx.config();
             self.service.persist_config(&store)
@@ -1212,6 +1973,7 @@ impl Plugin for SunriseSkillsPlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sunrise_plugin_sdk::server::Server;
 
     trait TestResultExt<T, E> {
         fn unwrap_err_ok(self) -> E;
@@ -1357,6 +2119,7 @@ mod tests {
         let config = SkillsConfig {
             xp_multiplier_percent: 250,
             perk_bonus_enabled: false,
+            ..SkillsConfig::default()
         };
         ok(save_config(&store, &config));
         assert_eq!(ok(load_config(&store)), config);
@@ -1417,6 +2180,158 @@ mod tests {
         ok(dispatch_event(&mut host, &mut event));
         assert!(service.skill_xp(player, Skill::Mining) > 0);
         assert!(manager.disable_plugin(PLUGIN_NAME, &mut host).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn active_abilities_unlock_cooldowns_and_effects() {
+        let now = Arc::new(std::sync::atomic::AtomicU64::new(1_000));
+        let clock_now = Arc::clone(&now);
+        let service = SkillsService::with_clock(Arc::new(move || {
+            clock_now.load(std::sync::atomic::Ordering::SeqCst)
+        }));
+        let player = PlayerId::new(21);
+        assert_eq!(
+            service
+                .activate_ability(player, ActiveAbility::SuperBreaker, 1_000)
+                .unwrap_err_ok(),
+            SkillError::AbilityLocked
+        );
+        ok(service.set_xp(player, Skill::Mining, xp_for_level(10)));
+        let activation = ok(service.activate_ability(player, ActiveAbility::SuperBreaker, 1_000));
+        assert_eq!(activation.expires_at_ms, 11_000);
+        assert!(service.is_ability_active(player, ActiveAbility::SuperBreaker, 5_000));
+        assert_eq!(
+            service
+                .activate_ability(player, ActiveAbility::SuperBreaker, 2_000)
+                .unwrap_err_ok(),
+            SkillError::AbilityOnCooldown(59_000)
+        );
+        assert!(!service.is_ability_active(player, ActiveAbility::SuperBreaker, 11_000));
+        ok(service.activate_ability(player, ActiveAbility::SuperBreaker, 61_000));
+        assert_eq!(service.panel_snapshot().abilities_activated, 2);
+        assert_eq!(
+            "super_breaker".parse::<ActiveAbility>(),
+            Ok(ActiveAbility::SuperBreaker)
+        );
+        assert_eq!(
+            "nope".parse::<ActiveAbility>(),
+            Err(SkillError::UnknownAbility)
+        );
+    }
+
+    #[test]
+    fn party_xp_sharing_and_management() {
+        let service = SkillsService::new();
+        let leader = PlayerId::new(1);
+        let member = PlayerId::new(2);
+        let outsider = PlayerId::new(3);
+        assert_eq!(service.create_party(leader), Ok(()));
+        assert_eq!(
+            service.create_party(leader),
+            Err(SkillError::AlreadyInParty)
+        );
+        assert_eq!(service.join_party(leader, member), Ok(()));
+        assert_eq!(service.party_members(leader), vec![leader, member]);
+        assert_eq!(service.party_of(member), Some(leader));
+        let shared =
+            service.share_party_xp(leader, Skill::Mining, 100, &[leader, member, outsider], 0);
+        assert_eq!(shared.len(), 1);
+        assert_eq!(shared[0].0, member);
+        assert_eq!(service.skill_xp(member, Skill::Mining), 25);
+        assert_eq!(service.skill_xp(outsider, Skill::Mining), 0);
+        assert_eq!(service.panel_snapshot().party_xp_shared, 1);
+        assert!(service.leave_party(leader));
+        assert_eq!(service.party_of(member), Some(member));
+        assert!(!service.leave_party(outsider));
+    }
+
+    #[test]
+    fn tree_feller_breaks_connected_logs_and_shares_party_xp() {
+        let dir = temp_data_dir("tree_feller");
+        let mut host = LiveServerHost::new();
+        host.server_mut().set_data_dir(dir.clone());
+        let world = ok(WorldId::new("overworld"));
+        ok(host.server_mut().create_world(&world));
+        let player = PlayerId::new(31);
+        let partner = PlayerId::new(32);
+        host.server_mut()
+            .add_player(sunrise_plugin_sdk::player::MockPlayer::new(
+                player,
+                "Alice",
+                sunrise_plugin_sdk::spatial::Location::at(world.clone(), 0.0, 64.0, 0.0),
+            ));
+        host.server_mut()
+            .add_player(sunrise_plugin_sdk::player::MockPlayer::new(
+                partner,
+                "Bob",
+                sunrise_plugin_sdk::spatial::Location::at(world.clone(), 0.0, 64.0, 0.0),
+            ));
+        let mut manager = PluginManager::new();
+        let plugin = SunriseSkillsPlugin::new();
+        let service = plugin.service();
+        assert!(manager.register(Box::new(plugin)).is_ok());
+        assert!(manager.enable_plugin(PLUGIN_NAME, &mut host).is_ok());
+        ok(service.set_xp(player, Skill::Woodcutting, xp_for_level(10)));
+        ok(service.create_party(player));
+        ok(service.join_party(player, partner));
+        ok(service.activate_ability_now(player, ActiveAbility::TreeFeller));
+        host.server_mut().with_world(&world, &mut |w| {
+            let _ = w.set_block(
+                BlockPos::new(1, 64, 0),
+                BlockState::new(MaterialId::vanilla("oak_log")),
+            );
+            let _ = w.set_block(
+                BlockPos::new(2, 64, 0),
+                BlockState::new(MaterialId::vanilla("oak_log")),
+            );
+        });
+        let mut event = BlockBreakEvent {
+            pos: BlockPos::new(0, 64, 0),
+            world: world.clone(),
+            block: BlockState::new(MaterialId::vanilla("oak_log")),
+            player,
+            drop_items: true,
+            exp_to_drop: 0,
+            cancelled: false,
+        };
+        ok(dispatch_event(&mut host, &mut event));
+        let mut air_count = 0;
+        host.server_mut().with_world(&world, &mut |w| {
+            if w.get_block(BlockPos::new(1, 64, 0)).material.key().key() == "air" {
+                air_count += 1;
+            }
+            if w.get_block(BlockPos::new(2, 64, 0)).material.key().key() == "air" {
+                air_count += 1;
+            }
+        });
+        assert_eq!(air_count, 2);
+        assert!(service.skill_xp(player, Skill::Woodcutting) > 8);
+        assert!(service.skill_xp(partner, Skill::Woodcutting) > 0);
+        assert!(manager.disable_plugin(PLUGIN_NAME, &mut host).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn crash_restart_restores_abilities_and_parties() {
+        let dir = temp_data_dir("restart_abilities");
+        let service = SkillsService::new();
+        service.set_data_dir(dir.clone());
+        let player = PlayerId::new(5);
+        let member = PlayerId::new(6);
+        ok(service.set_xp(player, Skill::Mining, xp_for_level(10)));
+        ok(service.create_party(player));
+        ok(service.join_party(player, member));
+        ok(service.activate_ability(player, ActiveAbility::SuperBreaker, 1_000));
+        ok(service.persist_state());
+        let restarted = SkillsService::new();
+        restarted.set_data_dir(dir.clone());
+        assert!(ok(restarted.load_state()));
+        assert_eq!(restarted.party_members(player), vec![player, member]);
+        assert_eq!(restarted.panel_snapshot().abilities_activated, 1);
+        assert!(
+            restarted.ability_cooldown_remaining(player, ActiveAbility::SuperBreaker, 2_000) > 0
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -10,8 +10,9 @@ the Sunrise SDK.
 
 ## Overview
 
-Jobs (Miner, Woodcutter, Hunter, Farmer, Builder) with payouts, job levels, anti-farm rate
-limits, and `/jobs`.
+Jobs (Miner, Woodcutter, Hunter, Farmer, Builder, Fisher, Enchanter) with payouts, job levels,
+multi-job limits, global and per-job XP/money boosters, anti-farm rate limits, furnace/brewing/
+enchanting/fishing hooks, `/jobs`, `/jobs top` and PAPI placeholders (`%jobs_*%`).
 
 ## Building and testing
 
