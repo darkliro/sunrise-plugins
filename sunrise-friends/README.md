@@ -10,7 +10,7 @@ the Sunrise SDK.
 
 ## Overview
 
-Friend requests, accept and remove, online status and cooldown-limited friend teleportation.
+Friend requests with accept, decline and cancel, notifications, blocks/unblocks, online status, configurable cooldown-limited friend teleportation and crash-safe atomic persistence.
 
 ## Building and testing
 

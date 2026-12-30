@@ -10,7 +10,7 @@ the Sunrise SDK.
 
 ## Overview
 
-Offline player mail inbox with send, read and clear plus periodic server announcements.
+Offline player mail inbox with send, reply, paginated inbox, read, delete, clear, admin sendall and unread join notices, plus periodic scheduled server announcements and crash-safe atomic persistence.
 
 ## Building and testing
 

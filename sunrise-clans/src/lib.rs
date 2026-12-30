@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use serde::{Deserialize, Serialize};
@@ -10,18 +11,79 @@ use sunrise_plugin_sdk::admin_panel::{PanelDescriptor, PanelWidget};
 use sunrise_plugin_sdk::brigadier::ArgumentType;
 use sunrise_plugin_sdk::command::{ArgSpec, CommandContext, CommandSpec};
 use sunrise_plugin_sdk::component::Component;
+use sunrise_plugin_sdk::config::ConfigStore;
 use sunrise_plugin_sdk::error::SdkResult;
-use sunrise_plugin_sdk::identity::PlayerId;
+use sunrise_plugin_sdk::identity::{PlayerId, WorldId};
 use sunrise_plugin_sdk::plugin::{ApiVersion, CommandResult, PluginMeta};
 use sunrise_plugin_sdk::prelude::{Plugin, PluginContext};
+use sunrise_plugin_sdk::spatial::Location;
 
 pub const PLUGIN_NAME: &str = "sunrise-clans";
 pub const COMMAND_NAME: &str = "clan";
 pub const CLAN_PREFIX: &str = "[Clans]";
+pub const CONFIG_PATH: &str = "clans.toml";
+pub const STATE_FILE: &str = "clans-state.json";
+const STATE_VERSION: u32 = 1;
 const MAX_CLAN_NAME_LEN: usize = 24;
 const MAX_CHAT_LEN: usize = 256;
 const MAX_RECENT: usize = 20;
 const MAX_BANK: u64 = 1_000_000_000_000;
+
+mod storage;
+use crate::storage::{atomic_write, confined_read_path, confined_write_path};
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ClansConfig {
+    pub max_clans: usize,
+    pub max_members: usize,
+    pub max_bank: u64,
+    pub allow_home: bool,
+}
+
+impl Default for ClansConfig {
+    fn default() -> Self {
+        Self {
+            max_clans: 1_000,
+            max_members: 50,
+            max_bank: MAX_BANK,
+            allow_home: true,
+        }
+    }
+}
+
+impl ClansConfig {
+    #[must_use]
+    pub fn normalized(mut self) -> Self {
+        self.max_clans = self.max_clans.clamp(1, 100_000);
+        self.max_members = self.max_members.clamp(1, 1_000);
+        self.max_bank = self.max_bank.clamp(1, MAX_BANK);
+        self
+    }
+}
+
+pub fn load_config(store: &dyn ConfigStore) -> SdkResult<ClansConfig> {
+    match store.load_raw(CONFIG_PATH)? {
+        Some(raw) => toml::from_str::<ClansConfig>(&raw)
+            .map(ClansConfig::normalized)
+            .map_err(|err| {
+                sunrise_plugin_sdk::error::SdkError::ConfigError(format!(
+                    "invalid {CONFIG_PATH}: {err}"
+                ))
+            }),
+        None => Ok(ClansConfig::default().normalized()),
+    }
+}
+
+pub fn save_config(store: &dyn ConfigStore, config: &ClansConfig) -> SdkResult<()> {
+    let normalized = config.clone().normalized();
+    let raw = toml::to_string(&normalized).map_err(|err| {
+        sunrise_plugin_sdk::error::SdkError::ConfigError(format!(
+            "failed to render {CONFIG_PATH}: {err}"
+        ))
+    })?;
+    store.save_raw(CONFIG_PATH, &raw)
+}
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -88,6 +150,16 @@ pub enum ClanError {
     MessageTooLong,
     InvalidRole,
     SelfRelation,
+    InviteNotFound,
+    InvalidTag,
+    HomeNotSet,
+    HomeDisabled,
+    PlayerOffline,
+    CannotKickSelf,
+    CannotKickLeader,
+    InsufficientRank,
+    ClanLimitReached,
+    ClanFull,
 }
 
 impl fmt::Display for ClanError {
@@ -110,13 +182,64 @@ impl fmt::Display for ClanError {
             Self::MessageTooLong => f.write_str("clan chat message is too long"),
             Self::InvalidRole => f.write_str("role must be leader, officer or member"),
             Self::SelfRelation => f.write_str("a clan cannot set a relation with itself"),
+            Self::InviteNotFound => f.write_str("no pending clan invite was found"),
+            Self::InvalidTag => f.write_str("clan tag must be 1-6 letters or digits"),
+            Self::HomeNotSet => f.write_str("clan home is not set"),
+            Self::HomeDisabled => f.write_str("clan homes are disabled"),
+            Self::PlayerOffline => f.write_str("player must be online"),
+            Self::CannotKickSelf => f.write_str("you cannot kick yourself"),
+            Self::CannotKickLeader => f.write_str("the clan leader cannot be kicked"),
+            Self::InsufficientRank => f.write_str("you do not have permission to do that"),
+            Self::ClanLimitReached => f.write_str("server clan limit reached"),
+            Self::ClanFull => f.write_str("clan is full"),
         }
     }
 }
 
 impl std::error::Error for ClanError {}
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ClanHome {
+    pub world: String,
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub yaw: f32,
+    pub pitch: f32,
+}
+
+impl ClanHome {
+    #[must_use]
+    pub fn from_location(location: &Location) -> Self {
+        Self {
+            world: location.world.as_str().to_owned(),
+            x: location.x,
+            y: location.y,
+            z: location.z,
+            yaw: location.yaw,
+            pitch: location.pitch,
+        }
+    }
+
+    pub fn to_location(&self) -> Result<Location, ClanError> {
+        let world = WorldId::new(&self.world).map_err(|_| ClanError::HomeNotSet)?;
+        Ok(Location::new(
+            world, self.x, self.y, self.z, self.yaw, self.pitch,
+        ))
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ClanStats {
+    pub deposits: u64,
+    pub withdrawals: u64,
+    pub chat_messages: u64,
+    pub invites_sent: u64,
+    pub members_kicked: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ClanView {
     pub name: String,
     pub leader: PlayerId,
@@ -124,15 +247,63 @@ pub struct ClanView {
     pub allies: BTreeSet<String>,
     pub rivals: BTreeSet<String>,
     pub bank: u64,
+    #[serde(default)]
+    pub tag: String,
+    #[serde(default)]
+    pub home: Option<ClanHome>,
+    #[serde(default)]
+    pub stats: ClanStats,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct Clan {
     leader: PlayerId,
     members: BTreeMap<PlayerId, Role>,
     allies: BTreeSet<String>,
     rivals: BTreeSet<String>,
     bank: u64,
+    #[serde(default)]
+    tag: String,
+    #[serde(default)]
+    home: Option<ClanHome>,
+    #[serde(default)]
+    stats: ClanStats,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct StoredClan {
+    name: String,
+    leader: PlayerId,
+    #[serde(default)]
+    members: BTreeMap<PlayerId, Role>,
+    #[serde(default)]
+    allies: BTreeSet<String>,
+    #[serde(default)]
+    rivals: BTreeSet<String>,
+    #[serde(default)]
+    bank: u64,
+    #[serde(default)]
+    tag: String,
+    #[serde(default)]
+    home: Option<ClanHome>,
+    #[serde(default)]
+    stats: ClanStats,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct StoredState {
+    #[serde(default)]
+    version: u32,
+    #[serde(default)]
+    clans: Vec<StoredClan>,
+    #[serde(default)]
+    invites: BTreeMap<PlayerId, BTreeSet<String>>,
+    #[serde(default)]
+    recent: Vec<String>,
+    #[serde(default)]
+    chat_messages: u64,
+    #[serde(default)]
+    total_deposits: u64,
 }
 
 impl Clan {
@@ -146,8 +317,10 @@ impl Clan {
 }
 
 struct ServiceState {
+    config: ClansConfig,
     clans: BTreeMap<String, Clan>,
     player_clans: BTreeMap<PlayerId, String>,
+    invites: BTreeMap<PlayerId, BTreeSet<String>>,
     recent: VecDeque<String>,
     chat_messages: u64,
     total_deposits: u64,
@@ -156,6 +329,9 @@ struct ServiceState {
 
 pub struct ClanService {
     state: Mutex<ServiceState>,
+    data_dir: Mutex<Option<PathBuf>>,
+    write_lock: Arc<Mutex<()>>,
+    last_written_revision: Arc<Mutex<u64>>,
 }
 
 impl ClanService {
@@ -163,14 +339,190 @@ impl ClanService {
     pub fn new() -> Self {
         Self {
             state: Mutex::new(ServiceState {
+                config: ClansConfig::default().normalized(),
                 clans: BTreeMap::new(),
                 player_clans: BTreeMap::new(),
+                invites: BTreeMap::new(),
                 recent: VecDeque::new(),
                 chat_messages: 0,
                 total_deposits: 0,
                 revision: 0,
             }),
+            data_dir: Mutex::new(None),
+            write_lock: Arc::new(Mutex::new(())),
+            last_written_revision: Arc::new(Mutex::new(0)),
         }
+    }
+
+    pub fn set_data_dir(&self, dir: PathBuf) {
+        *self.data_dir.lock().unwrap_or_else(PoisonError::into_inner) = Some(dir);
+    }
+
+    #[must_use]
+    pub fn config(&self) -> ClansConfig {
+        self.lock().config.clone()
+    }
+
+    pub fn replace_config(&self, config: ClansConfig) {
+        self.lock().config = config.normalized();
+    }
+
+    pub fn reload_config(&self, store: &dyn ConfigStore) -> SdkResult<ClansConfig> {
+        let config = load_config(store)?;
+        self.replace_config(config.clone());
+        Ok(config)
+    }
+
+    pub fn persist_config(&self, store: &dyn ConfigStore) -> SdkResult<()> {
+        save_config(store, &self.config())
+    }
+
+    fn state_snapshot(&self) -> Option<(PathBuf, u64, StoredState)> {
+        let dir = self
+            .data_dir
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()?;
+        let state = self.lock();
+        let clans = state
+            .clans
+            .iter()
+            .map(|(name, clan)| StoredClan {
+                name: name.clone(),
+                leader: clan.leader,
+                members: clan.members.clone(),
+                allies: clan.allies.clone(),
+                rivals: clan.rivals.clone(),
+                bank: clan.bank,
+                tag: clan.tag.clone(),
+                home: clan.home.clone(),
+                stats: clan.stats.clone(),
+            })
+            .collect();
+        Some((
+            dir,
+            state.revision,
+            StoredState {
+                version: STATE_VERSION,
+                clans,
+                invites: state.invites.clone(),
+                recent: state.recent.iter().cloned().collect(),
+                chat_messages: state.chat_messages,
+                total_deposits: state.total_deposits,
+            },
+        ))
+    }
+
+    /// Restores clans, members, invites and bank state after a crash or restart.
+    pub fn load_state(&self) -> Result<bool, String> {
+        let Some(dir) = self
+            .data_dir
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+        else {
+            return Ok(false);
+        };
+        let path = confined_read_path(&dir, Path::new(STATE_FILE))
+            .map_err(|err| format!("resolve {STATE_FILE}: {err}"))?;
+        if !path.exists() {
+            return Ok(false);
+        }
+        let bytes =
+            std::fs::read(&path).map_err(|err| format!("read {}: {err}", path.display()))?;
+        let stored: StoredState =
+            serde_json::from_slice(&bytes).map_err(|err| format!("parse {STATE_FILE}: {err}"))?;
+        if stored.version != STATE_VERSION {
+            return Err(format!(
+                "unsupported {STATE_FILE} version {} (expected {STATE_VERSION})",
+                stored.version
+            ));
+        }
+        let mut clans = BTreeMap::new();
+        let mut player_clans = BTreeMap::new();
+        for entry in stored.clans {
+            let key = Self::normalize_name(&entry.name).map_err(|err| err.to_string())?;
+            let mut members = entry.members;
+            members.insert(entry.leader, Role::Leader);
+            for member in members.keys() {
+                player_clans.insert(*member, key.clone());
+            }
+            let clan = Clan {
+                leader: entry.leader,
+                members,
+                allies: entry.allies,
+                rivals: entry.rivals,
+                bank: entry.bank.min(MAX_BANK),
+                tag: entry.tag,
+                home: entry.home,
+                stats: entry.stats,
+            };
+            clans.insert(key, clan);
+        }
+        let mut invites = stored.invites;
+        for invited in invites.values_mut() {
+            invited.retain(|name| clans.contains_key(name));
+        }
+        invites.retain(|_, names| !names.is_empty());
+        let mut state = self.lock();
+        state.clans = clans;
+        state.player_clans = player_clans;
+        state.invites = invites;
+        state.recent = stored.recent.into_iter().collect();
+        state.chat_messages = stored.chat_messages;
+        state.total_deposits = stored.total_deposits;
+        state.revision = state.revision.saturating_add(1);
+        Ok(true)
+    }
+
+    /// Atomically persists clan state without holding the state mutex.
+    pub fn persist_state(&self) -> Result<(), String> {
+        let Some((dir, revision, stored)) = self.state_snapshot() else {
+            return Ok(());
+        };
+        let _guard = self
+            .write_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut last = self
+            .last_written_revision
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if revision < *last {
+            return Ok(());
+        }
+        let bytes =
+            serde_json::to_vec(&stored).map_err(|err| format!("serialize {STATE_FILE}: {err}"))?;
+        let path = confined_write_path(&dir, Path::new(STATE_FILE))
+            .map_err(|err| format!("resolve {STATE_FILE}: {err}"))?;
+        atomic_write(&path, &bytes).map_err(|err| format!("write {}: {err}", path.display()))?;
+        *last = revision;
+        Ok(())
+    }
+
+    /// Persists state on a background thread off the tick/event path.
+    pub fn persist_state_async(&self) {
+        let Some((dir, revision, stored)) = self.state_snapshot() else {
+            return;
+        };
+        let write_lock = Arc::clone(&self.write_lock);
+        let last_written = Arc::clone(&self.last_written_revision);
+        std::thread::spawn(move || {
+            let _guard = write_lock.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut last = last_written.lock().unwrap_or_else(PoisonError::into_inner);
+            if revision < *last {
+                return;
+            }
+            let Ok(bytes) = serde_json::to_vec(&stored) else {
+                return;
+            };
+            let Ok(path) = confined_write_path(&dir, Path::new(STATE_FILE)) else {
+                return;
+            };
+            if atomic_write(&path, &bytes).is_ok() {
+                *last = revision;
+            }
+        });
     }
 
     fn lock(&self) -> MutexGuard<'_, ServiceState> {
@@ -199,26 +551,38 @@ impl ClanService {
 
     pub fn create_clan(&self, leader: PlayerId, name: &str) -> Result<ClanView, ClanError> {
         let key = Self::normalize_name(name)?;
-        let mut state = self.lock();
-        if state.player_clans.contains_key(&leader) {
-            return Err(ClanError::AlreadyInClan);
+        let outcome = (|| {
+            let mut state = self.lock();
+            if state.player_clans.contains_key(&leader) {
+                return Err(ClanError::AlreadyInClan);
+            }
+            if state.clans.contains_key(&key) {
+                return Err(ClanError::NameTaken);
+            }
+            if state.clans.len() >= state.config.max_clans {
+                return Err(ClanError::ClanLimitReached);
+            }
+            let mut members = BTreeMap::new();
+            members.insert(leader, Role::Leader);
+            let clan = Clan {
+                leader,
+                members,
+                allies: BTreeSet::new(),
+                rivals: BTreeSet::new(),
+                bank: 0,
+                tag: String::new(),
+                home: None,
+                stats: ClanStats::default(),
+            };
+            state.player_clans.insert(leader, key.clone());
+            state.clans.insert(key.clone(), clan);
+            Self::record(&mut state, format!("clan created: {key}"));
+            Ok(Self::view(&state, &key))
+        })();
+        if outcome.is_ok() {
+            self.persist_state_async();
         }
-        if state.clans.contains_key(&key) {
-            return Err(ClanError::NameTaken);
-        }
-        let mut members = BTreeMap::new();
-        members.insert(leader, Role::Leader);
-        let clan = Clan {
-            leader,
-            members,
-            allies: BTreeSet::new(),
-            rivals: BTreeSet::new(),
-            bank: 0,
-        };
-        state.player_clans.insert(leader, key.clone());
-        state.clans.insert(key.clone(), clan);
-        Self::record(&mut state, format!("clan created: {key}"));
-        Ok(Self::view(&state, &key))
+        outcome
     }
 
     fn view(state: &ServiceState, key: &str) -> ClanView {
@@ -242,77 +606,389 @@ impl ClanService {
             allies: clan.allies.clone(),
             rivals: clan.rivals.clone(),
             bank: clan.bank,
+            tag: clan.tag.clone(),
+            home: clan.home.clone(),
+            stats: clan.stats.clone(),
         }
     }
 
     pub fn disband(&self, actor: PlayerId) -> Result<String, ClanError> {
-        let mut state = self.lock();
-        let Some(key) = state.player_clans.get(&actor).cloned() else {
-            return Err(ClanError::NotInClan);
-        };
-        if state.clans[&key].leader != actor {
-            return Err(ClanError::NotLeader);
+        let outcome = (|| {
+            let mut state = self.lock();
+            let Some(key) = state.player_clans.get(&actor).cloned() else {
+                return Err(ClanError::NotInClan);
+            };
+            if state.clans.get(&key).ok_or(ClanError::ClanNotFound)?.leader != actor {
+                return Err(ClanError::NotLeader);
+            }
+            let removed = state.clans.remove(&key).ok_or(ClanError::ClanNotFound)?;
+            for member in removed.members.keys() {
+                state.player_clans.remove(member);
+            }
+            for other in state.clans.values_mut() {
+                other.allies.remove(&key);
+                other.rivals.remove(&key);
+            }
+            for invites in state.invites.values_mut() {
+                invites.remove(&key);
+            }
+            state.invites.retain(|_, invites| !invites.is_empty());
+            Self::record(&mut state, format!("clan disbanded: {key}"));
+            Ok(key)
+        })();
+        if outcome.is_ok() {
+            self.persist_state_async();
         }
-        let removed = state.clans.remove(&key).ok_or(ClanError::ClanNotFound)?;
-        for member in removed.members.keys() {
-            state.player_clans.remove(member);
-        }
-        for other in state.clans.values_mut() {
-            other.allies.remove(&key);
-            other.rivals.remove(&key);
-        }
-        Self::record(&mut state, format!("clan disbanded: {key}"));
-        Ok(key)
+        outcome
     }
 
     pub fn add_member(&self, actor: PlayerId, target: PlayerId) -> Result<String, ClanError> {
-        let mut state = self.lock();
-        let Some(key) = state.player_clans.get(&actor).cloned() else {
-            return Err(ClanError::NotInClan);
-        };
-        if !state.clans[&key].is_officer(actor) {
-            return Err(ClanError::NotOfficer);
-        }
-        if state.player_clans.contains_key(&target) {
-            return Err(ClanError::AlreadyInClan);
-        }
-        if let Some(clan) = state.clans.get_mut(&key) {
+        let outcome = (|| {
+            let mut state = self.lock();
+            let Some(key) = state.player_clans.get(&actor).cloned() else {
+                return Err(ClanError::NotInClan);
+            };
+            if !state
+                .clans
+                .get(&key)
+                .ok_or(ClanError::ClanNotFound)?
+                .is_officer(actor)
+            {
+                return Err(ClanError::NotOfficer);
+            }
+            if state.player_clans.contains_key(&target) {
+                return Err(ClanError::AlreadyInClan);
+            }
+            if target == actor {
+                return Err(ClanError::AlreadyInClan);
+            }
+            let max_members = state.config.max_members;
+            let clan = state.clans.get_mut(&key).ok_or(ClanError::ClanNotFound)?;
+            if clan.members.len() >= max_members {
+                return Err(ClanError::ClanFull);
+            }
             clan.members.insert(target, Role::Member);
+            state.player_clans.insert(target, key.clone());
+            if let Some(invites) = state.invites.get_mut(&target) {
+                invites.remove(&key);
+                if invites.is_empty() {
+                    state.invites.remove(&target);
+                }
+            }
+            Self::record(&mut state, format!("member added to {key}"));
+            Ok(key)
+        })();
+        if outcome.is_ok() {
+            self.persist_state_async();
         }
-        state.player_clans.insert(target, key.clone());
-        Self::record(&mut state, format!("member added to {key}"));
-        Ok(key)
+        outcome
+    }
+
+    pub fn invite(&self, actor: PlayerId, target: PlayerId) -> Result<String, ClanError> {
+        if actor == target {
+            return Err(ClanError::SelfRelation);
+        }
+        let outcome = (|| {
+            let mut state = self.lock();
+            let Some(key) = state.player_clans.get(&actor).cloned() else {
+                return Err(ClanError::NotInClan);
+            };
+            if !state
+                .clans
+                .get(&key)
+                .ok_or(ClanError::ClanNotFound)?
+                .is_officer(actor)
+            {
+                return Err(ClanError::NotOfficer);
+            }
+            if state.player_clans.contains_key(&target) {
+                return Err(ClanError::AlreadyInClan);
+            }
+            state.invites.entry(target).or_default().insert(key.clone());
+            if let Some(clan) = state.clans.get_mut(&key) {
+                clan.stats.invites_sent = clan.stats.invites_sent.saturating_add(1);
+            }
+            Self::record(&mut state, format!("invite sent for {key}"));
+            Ok(key)
+        })();
+        if outcome.is_ok() {
+            self.persist_state_async();
+        }
+        outcome
+    }
+
+    pub fn accept_invite(
+        &self,
+        player: PlayerId,
+        clan_name: Option<&str>,
+    ) -> Result<String, ClanError> {
+        let outcome = (|| {
+            let mut state = self.lock();
+            if state.player_clans.contains_key(&player) {
+                return Err(ClanError::AlreadyInClan);
+            }
+            let key = match clan_name {
+                Some(raw) => {
+                    let key = raw.trim().to_ascii_lowercase();
+                    if !state
+                        .invites
+                        .get(&player)
+                        .is_some_and(|invites| invites.contains(&key))
+                    {
+                        return Err(ClanError::InviteNotFound);
+                    }
+                    key
+                }
+                None => state
+                    .invites
+                    .get(&player)
+                    .and_then(|invites| invites.iter().next().cloned())
+                    .ok_or(ClanError::InviteNotFound)?,
+            };
+            let max_members = state.config.max_members;
+            let clan = state.clans.get_mut(&key).ok_or(ClanError::ClanNotFound)?;
+            if clan.members.len() >= max_members {
+                return Err(ClanError::ClanFull);
+            }
+            clan.members.insert(player, Role::Member);
+            {
+                let Some(invites) = state.invites.get_mut(&player) else {
+                    return Err(ClanError::InviteNotFound);
+                };
+                invites.remove(&key);
+                if invites.is_empty() {
+                    state.invites.remove(&player);
+                }
+            }
+            state.player_clans.insert(player, key.clone());
+            Self::record(&mut state, format!("invite accepted for {key}"));
+            Ok(key)
+        })();
+        if outcome.is_ok() {
+            self.persist_state_async();
+        }
+        outcome
+    }
+
+    pub fn decline_invite(
+        &self,
+        player: PlayerId,
+        clan_name: Option<&str>,
+    ) -> Result<String, ClanError> {
+        let outcome = (|| {
+            let mut state = self.lock();
+            let key = match clan_name {
+                Some(raw) => {
+                    let key = raw.trim().to_ascii_lowercase();
+                    if !state
+                        .invites
+                        .get(&player)
+                        .is_some_and(|invites| invites.contains(&key))
+                    {
+                        return Err(ClanError::InviteNotFound);
+                    }
+                    key
+                }
+                None => state
+                    .invites
+                    .get(&player)
+                    .and_then(|invites| invites.iter().next().cloned())
+                    .ok_or(ClanError::InviteNotFound)?,
+            };
+            if let Some(invites) = state.invites.get_mut(&player) {
+                invites.remove(&key);
+                if invites.is_empty() {
+                    state.invites.remove(&player);
+                }
+            }
+            Self::record(&mut state, format!("invite declined for {key}"));
+            Ok(key)
+        })();
+        if outcome.is_ok() {
+            self.persist_state_async();
+        }
+        outcome
+    }
+
+    pub fn kick(&self, actor: PlayerId, target: PlayerId) -> Result<String, ClanError> {
+        let outcome = (|| {
+            let mut state = self.lock();
+            let Some(key) = state.player_clans.get(&actor).cloned() else {
+                return Err(ClanError::NotInClan);
+            };
+            let (leader, actor_is_officer, target_role) = {
+                let clan = state.clans.get(&key).ok_or(ClanError::ClanNotFound)?;
+                (
+                    clan.leader,
+                    clan.is_officer(actor),
+                    clan.members.get(&target).copied(),
+                )
+            };
+            if !actor_is_officer {
+                return Err(ClanError::NotOfficer);
+            }
+            let Some(target_role) = target_role else {
+                return Err(ClanError::TargetNotInClan);
+            };
+            if target == actor {
+                return Err(ClanError::CannotKickSelf);
+            }
+            if target == leader {
+                return Err(ClanError::CannotKickLeader);
+            }
+            if actor != leader && target_role != Role::Member {
+                return Err(ClanError::InsufficientRank);
+            }
+            let clan = state.clans.get_mut(&key).ok_or(ClanError::ClanNotFound)?;
+            clan.members.remove(&target);
+            clan.stats.members_kicked = clan.stats.members_kicked.saturating_add(1);
+            state.player_clans.remove(&target);
+            Self::record(&mut state, format!("member kicked from {key}"));
+            Ok(key)
+        })();
+        if outcome.is_ok() {
+            self.persist_state_async();
+        }
+        outcome
+    }
+
+    pub fn transfer(&self, actor: PlayerId, target: PlayerId) -> Result<String, ClanError> {
+        let outcome = (|| {
+            let mut state = self.lock();
+            let Some(key) = state.player_clans.get(&actor).cloned() else {
+                return Err(ClanError::NotInClan);
+            };
+            if target == actor {
+                return Err(ClanError::CannotTargetLeader);
+            }
+            let clan = state.clans.get_mut(&key).ok_or(ClanError::ClanNotFound)?;
+            if clan.leader != actor {
+                return Err(ClanError::NotLeader);
+            }
+            if !clan.members.contains_key(&target) {
+                return Err(ClanError::TargetNotInClan);
+            }
+            clan.leader = target;
+            clan.members.insert(target, Role::Leader);
+            clan.members.insert(actor, Role::Officer);
+            Self::record(&mut state, format!("leadership transferred in {key}"));
+            Ok(key)
+        })();
+        if outcome.is_ok() {
+            self.persist_state_async();
+        }
+        outcome
+    }
+
+    pub fn set_tag(&self, actor: PlayerId, tag: &str) -> Result<String, ClanError> {
+        let trimmed = tag.trim();
+        let normalized = if trimmed.is_empty() {
+            String::new()
+        } else if trimmed.len() <= 6 && trimmed.chars().all(|c| c.is_ascii_alphanumeric()) {
+            trimmed.to_ascii_uppercase()
+        } else {
+            return Err(ClanError::InvalidTag);
+        };
+        let outcome = (|| {
+            let mut state = self.lock();
+            let Some(key) = state.player_clans.get(&actor).cloned() else {
+                return Err(ClanError::NotInClan);
+            };
+            let clan = state.clans.get_mut(&key).ok_or(ClanError::ClanNotFound)?;
+            if !clan.is_officer(actor) {
+                return Err(ClanError::NotOfficer);
+            }
+            clan.tag = normalized.clone();
+            Self::record(&mut state, format!("tag updated in {key}"));
+            Ok(normalized)
+        })();
+        if outcome.is_ok() {
+            self.persist_state_async();
+        }
+        outcome
+    }
+
+    pub fn set_home(&self, actor: PlayerId, location: &Location) -> Result<(), ClanError> {
+        let outcome = (|| {
+            let mut state = self.lock();
+            if !state.config.allow_home {
+                return Err(ClanError::HomeDisabled);
+            }
+            let Some(key) = state.player_clans.get(&actor).cloned() else {
+                return Err(ClanError::NotInClan);
+            };
+            let club_home = ClanHome::from_location(location);
+            let clan = state.clans.get_mut(&key).ok_or(ClanError::ClanNotFound)?;
+            if !clan.is_officer(actor) {
+                return Err(ClanError::NotOfficer);
+            }
+            clan.home = Some(club_home);
+            Self::record(&mut state, format!("home updated in {key}"));
+            Ok(())
+        })();
+        if outcome.is_ok() {
+            self.persist_state_async();
+        }
+        outcome
+    }
+
+    pub fn clan_home(&self, actor: PlayerId) -> Result<ClanHome, ClanError> {
+        let state = self.lock();
+        let key = state
+            .player_clans
+            .get(&actor)
+            .cloned()
+            .ok_or(ClanError::NotInClan)?;
+        let clan = state.clans.get(&key).ok_or(ClanError::ClanNotFound)?;
+        clan.home.clone().ok_or(ClanError::HomeNotSet)
+    }
+
+    #[must_use]
+    pub fn invites_for(&self, player: PlayerId) -> Vec<String> {
+        self.lock()
+            .invites
+            .get(&player)
+            .map(|invites| invites.iter().cloned().collect())
+            .unwrap_or_default()
     }
 
     pub fn set_role(&self, actor: PlayerId, target: PlayerId, role: Role) -> Result<(), ClanError> {
         if role == Role::Leader {
             return Err(ClanError::InvalidRole);
         }
-        let mut state = self.lock();
-        let Some(key) = state.player_clans.get(&actor).cloned() else {
-            return Err(ClanError::NotInClan);
-        };
-        let Some(clan) = state.clans.get_mut(&key) else {
-            return Err(ClanError::ClanNotFound);
-        };
-        if clan.leader != actor {
-            return Err(ClanError::NotLeader);
+        let outcome = (|| {
+            let mut state = self.lock();
+            let Some(key) = state.player_clans.get(&actor).cloned() else {
+                return Err(ClanError::NotInClan);
+            };
+            let Some(clan) = state.clans.get_mut(&key) else {
+                return Err(ClanError::ClanNotFound);
+            };
+            if clan.leader != actor {
+                return Err(ClanError::NotLeader);
+            }
+            if target == clan.leader {
+                return Err(ClanError::CannotTargetLeader);
+            }
+            if !clan.members.contains_key(&target) {
+                return Err(ClanError::TargetNotInClan);
+            }
+            clan.members.insert(target, role);
+            Self::record(&mut state, format!("role changed in {key}"));
+            Ok(())
+        })();
+        if outcome.is_ok() {
+            self.persist_state_async();
         }
-        if target == clan.leader {
-            return Err(ClanError::CannotTargetLeader);
-        }
-        if !clan.members.contains_key(&target) {
-            return Err(ClanError::TargetNotInClan);
-        }
-        clan.members.insert(target, role);
-        Self::record(&mut state, format!("role changed in {key}"));
-        Ok(())
+        outcome
     }
 
+    #[must_use]
     pub fn clan_of(&self, player: PlayerId) -> Option<String> {
         self.lock().player_clans.get(&player).cloned()
     }
 
+    #[must_use]
     pub fn clan_info(&self, name: &str) -> Option<ClanView> {
         let key = name.trim().to_ascii_lowercase();
         let state = self.lock();
@@ -335,18 +1011,32 @@ impl ClanService {
         if trimmed.chars().count() > MAX_CHAT_LEN {
             return Err(ClanError::MessageTooLong);
         }
-        let mut state = self.lock();
-        let Some(key) = state.player_clans.get(&sender).cloned() else {
-            return Err(ClanError::NotInClan);
-        };
-        let Some(clan) = state.clans.get(&key) else {
-            return Err(ClanError::ClanNotFound);
-        };
-        let recipients: Vec<PlayerId> = clan.members.keys().copied().collect();
-        state.chat_messages = state.chat_messages.saturating_add(1);
-        let line = format!("[Clan:{key}] {sender_name}: {trimmed}");
-        Self::record(&mut state, format!("clan chat in {key}"));
-        Ok((line, recipients))
+        let outcome = (|| {
+            let mut state = self.lock();
+            let Some(key) = state.player_clans.get(&sender).cloned() else {
+                return Err(ClanError::NotInClan);
+            };
+            let Some(clan) = state.clans.get(&key) else {
+                return Err(ClanError::ClanNotFound);
+            };
+            let recipients: Vec<PlayerId> = clan.members.keys().copied().collect();
+            let tag_part = if clan.tag.is_empty() {
+                String::new()
+            } else {
+                format!("[{}]", clan.tag)
+            };
+            state.chat_messages = state.chat_messages.saturating_add(1);
+            if let Some(clan) = state.clans.get_mut(&key) {
+                clan.stats.chat_messages = clan.stats.chat_messages.saturating_add(1);
+            }
+            let line = format!("[Clan:{key}]{tag_part} {sender_name}: {trimmed}");
+            Self::record(&mut state, format!("clan chat in {key}"));
+            Ok((line, recipients))
+        })();
+        if outcome.is_ok() {
+            self.persist_state_async();
+        }
+        outcome
     }
 
     pub fn set_relation(
@@ -356,96 +1046,117 @@ impl ClanService {
         relation: Relation,
     ) -> Result<(), ClanError> {
         let other_key = other_clan.trim().to_ascii_lowercase();
-        let mut state = self.lock();
-        let Some(key) = state.player_clans.get(&actor).cloned() else {
-            return Err(ClanError::NotInClan);
-        };
-        if key == other_key {
-            return Err(ClanError::SelfRelation);
-        }
-        if !state.clans.contains_key(&other_key) {
-            return Err(ClanError::ClanNotFound);
-        }
-        if state.clans[&key].leader != actor {
-            return Err(ClanError::NotLeader);
-        }
-        {
-            let own = state.clans.get_mut(&key).ok_or(ClanError::ClanNotFound)?;
-            own.allies.remove(&other_key);
-            own.rivals.remove(&other_key);
-            match relation {
-                Relation::Ally => {
-                    own.allies.insert(other_key.clone());
-                }
-                Relation::Rival => {
-                    own.rivals.insert(other_key.clone());
-                }
-                Relation::Neutral => {}
+        let outcome = (|| {
+            let mut state = self.lock();
+            let Some(key) = state.player_clans.get(&actor).cloned() else {
+                return Err(ClanError::NotInClan);
+            };
+            if key == other_key {
+                return Err(ClanError::SelfRelation);
             }
-        }
-        {
-            let other = state
-                .clans
-                .get_mut(&other_key)
-                .ok_or(ClanError::ClanNotFound)?;
-            other.allies.remove(&key);
-            other.rivals.remove(&key);
-            match relation {
-                Relation::Ally => {
-                    other.allies.insert(key.clone());
-                }
-                Relation::Rival => {
-                    other.rivals.insert(key.clone());
-                }
-                Relation::Neutral => {}
+            if !state.clans.contains_key(&other_key) {
+                return Err(ClanError::ClanNotFound);
             }
+            if state.clans.get(&key).ok_or(ClanError::ClanNotFound)?.leader != actor {
+                return Err(ClanError::NotLeader);
+            }
+            {
+                let own = state.clans.get_mut(&key).ok_or(ClanError::ClanNotFound)?;
+                own.allies.remove(&other_key);
+                own.rivals.remove(&other_key);
+                match relation {
+                    Relation::Ally => {
+                        own.allies.insert(other_key.clone());
+                    }
+                    Relation::Rival => {
+                        own.rivals.insert(other_key.clone());
+                    }
+                    Relation::Neutral => {}
+                }
+            }
+            {
+                let other = state
+                    .clans
+                    .get_mut(&other_key)
+                    .ok_or(ClanError::ClanNotFound)?;
+                other.allies.remove(&key);
+                other.rivals.remove(&key);
+                match relation {
+                    Relation::Ally => {
+                        other.allies.insert(key.clone());
+                    }
+                    Relation::Rival => {
+                        other.rivals.insert(key.clone());
+                    }
+                    Relation::Neutral => {}
+                }
+            }
+            Self::record(
+                &mut state,
+                format!("relation {key} -> {other_key}: {:?}", relation),
+            );
+            Ok(())
+        })();
+        if outcome.is_ok() {
+            self.persist_state_async();
         }
-        Self::record(
-            &mut state,
-            format!("relation {key} -> {other_key}: {:?}", relation),
-        );
-        Ok(())
+        outcome
     }
 
     pub fn deposit(&self, actor: PlayerId, amount: u64) -> Result<u64, ClanError> {
         if amount == 0 {
             return Err(ClanError::InvalidAmount);
         }
-        let mut state = self.lock();
-        let Some(key) = state.player_clans.get(&actor).cloned() else {
-            return Err(ClanError::NotInClan);
-        };
-        let clan = state.clans.get_mut(&key).ok_or(ClanError::ClanNotFound)?;
-        let next = clan
-            .bank
-            .checked_add(amount)
-            .filter(|total| *total <= MAX_BANK)
-            .ok_or(ClanError::InvalidAmount)?;
-        clan.bank = next;
-        state.total_deposits = state.total_deposits.saturating_add(amount);
-        Self::record(&mut state, format!("bank deposit in {key}: {amount}"));
-        Ok(next)
+        let outcome = (|| {
+            let mut state = self.lock();
+            let max_bank = state.config.max_bank.min(MAX_BANK);
+            let Some(key) = state.player_clans.get(&actor).cloned() else {
+                return Err(ClanError::NotInClan);
+            };
+            let clan = state.clans.get_mut(&key).ok_or(ClanError::ClanNotFound)?;
+            let next = clan
+                .bank
+                .checked_add(amount)
+                .filter(|total| *total <= max_bank)
+                .ok_or(ClanError::InvalidAmount)?;
+            clan.bank = next;
+            clan.stats.deposits = clan.stats.deposits.saturating_add(amount);
+            state.total_deposits = state.total_deposits.saturating_add(amount);
+            Self::record(&mut state, format!("bank deposit in {key}: {amount}"));
+            Ok(next)
+        })();
+        if outcome.is_ok() {
+            self.persist_state_async();
+        }
+        outcome
     }
 
     pub fn withdraw(&self, actor: PlayerId, amount: u64) -> Result<u64, ClanError> {
         if amount == 0 {
             return Err(ClanError::InvalidAmount);
         }
-        let mut state = self.lock();
-        let Some(key) = state.player_clans.get(&actor).cloned() else {
-            return Err(ClanError::NotInClan);
-        };
-        let clan = state.clans.get_mut(&key).ok_or(ClanError::ClanNotFound)?;
-        if !clan.is_officer(actor) {
-            return Err(ClanError::NotOfficer);
+        let outcome = (|| {
+            let mut state = self.lock();
+            let Some(key) = state.player_clans.get(&actor).cloned() else {
+                return Err(ClanError::NotInClan);
+            };
+            let clan = state.clans.get_mut(&key).ok_or(ClanError::ClanNotFound)?;
+            if !clan.is_officer(actor) {
+                return Err(ClanError::NotOfficer);
+            }
+            if clan.bank < amount {
+                return Err(ClanError::InsufficientBank);
+            }
+            clan.bank -= amount;
+            clan.stats.withdrawals = clan.stats.withdrawals.saturating_add(amount);
+            let remaining = clan.bank;
+            Self::record(&mut state, format!("bank withdrawal in {key}: {amount}"));
+            Ok(remaining)
+        })();
+        if outcome.is_ok() {
+            self.persist_state_async();
         }
-        if clan.bank < amount {
-            return Err(ClanError::InsufficientBank);
-        }
-        clan.bank -= amount;
-        let remaining = clan.bank;
-        Self::record(&mut state, format!("bank withdrawal in {key}: {amount}"));
-        Ok(remaining)
+        outcome
     }
 
     #[must_use]
@@ -625,7 +1336,42 @@ fn register_commands(ctx: &mut PluginContext<'_>, service: Arc<ClanService>) -> 
                         max: i32::MAX,
                     },
                 )),
-            ),
+            )
+            .subcommand(
+                CommandSpec::new("invite")
+                    .arg(ArgSpec::required("player").with_type(ArgumentType::Word)),
+            )
+            .subcommand(
+                CommandSpec::new("accept")
+                    .arg(ArgSpec::optional("clan").with_type(ArgumentType::Word)),
+            )
+            .subcommand(
+                CommandSpec::new("decline")
+                    .arg(ArgSpec::optional("clan").with_type(ArgumentType::Word)),
+            )
+            .subcommand(
+                CommandSpec::new("kick")
+                    .arg(ArgSpec::required("player").with_type(ArgumentType::Word)),
+            )
+            .subcommand(
+                CommandSpec::new("promote")
+                    .arg(ArgSpec::required("player").with_type(ArgumentType::Word)),
+            )
+            .subcommand(
+                CommandSpec::new("demote")
+                    .arg(ArgSpec::required("player").with_type(ArgumentType::Word)),
+            )
+            .subcommand(
+                CommandSpec::new("transfer")
+                    .arg(ArgSpec::required("player").with_type(ArgumentType::Word)),
+            )
+            .subcommand(
+                CommandSpec::new("tag").arg(ArgSpec::optional("tag").with_type(ArgumentType::Word)),
+            )
+            .subcommand(CommandSpec::new("sethome"))
+            .subcommand(CommandSpec::new("home"))
+            .subcommand(CommandSpec::new("stats"))
+            .subcommand(CommandSpec::new("reload")),
         Box::new(move |command_ctx, server, sink| {
             handle_clan_command(&service, command_ctx, server, sink)
         }),
@@ -649,7 +1395,7 @@ fn handle_clan_command(
     sink: &mut dyn sunrise_plugin_sdk::actor::MessageSink,
 ) -> CommandResult {
     let Some(sub) = ctx.args.first().map(String::as_str) else {
-        let usage = "[Clans] Usage: /clan <create|disband|add|role|chat|ally|rival|neutral|bank|deposit|withdraw>";
+        let usage = "[Clans] Usage: /clan <create|disband|add|invite|accept|decline|kick|role|promote|demote|transfer|tag|sethome|home|stats|chat|ally|rival|neutral|bank|deposit|withdraw|reload>";
         sink.send_message(usage);
         return CommandResult::Usage(usage.to_owned());
     };
@@ -722,6 +1468,172 @@ fn handle_clan_command(
                     .set_role(player, target, role)
                     .map(|()| format!("Role set to {}.", role.as_str())),
             )
+        }
+        "invite" => {
+            let Some(raw) = ctx.args.get(1) else {
+                return CommandResult::Usage("/clan invite <player:word>".to_owned());
+            };
+            let Some(target) = resolve_player(server, raw) else {
+                return reply(sink, Err(ClanError::TargetNotInClan));
+            };
+            reply(
+                sink,
+                service
+                    .invite(player, target)
+                    .map(|name| format!("Invited player to clan '{name}'.")),
+            )
+        }
+        "accept" => reply(
+            sink,
+            service
+                .accept_invite(player, ctx.args.get(1).map(String::as_str))
+                .map(|name| format!("You joined clan '{name}'.")),
+        ),
+        "decline" => reply(
+            sink,
+            service
+                .decline_invite(player, ctx.args.get(1).map(String::as_str))
+                .map(|name| format!("Declined invite to clan '{name}'.")),
+        ),
+        "kick" => {
+            let Some(raw) = ctx.args.get(1) else {
+                return CommandResult::Usage("/clan kick <player:word>".to_owned());
+            };
+            let Some(target) = resolve_player(server, raw) else {
+                return reply(sink, Err(ClanError::TargetNotInClan));
+            };
+            reply(
+                sink,
+                service
+                    .kick(player, target)
+                    .map(|name| format!("Kicked player from clan '{name}'.")),
+            )
+        }
+        "promote" | "demote" => {
+            let Some(raw) = ctx.args.get(1) else {
+                return CommandResult::Usage(format!("/clan {sub} <player:word>"));
+            };
+            let Some(target) = resolve_player(server, raw) else {
+                return reply(sink, Err(ClanError::TargetNotInClan));
+            };
+            let role = if sub == "promote" {
+                Role::Officer
+            } else {
+                Role::Member
+            };
+            reply(
+                sink,
+                service
+                    .set_role(player, target, role)
+                    .map(|()| format!("Role set to {}.", role.as_str())),
+            )
+        }
+        "transfer" => {
+            let Some(raw) = ctx.args.get(1) else {
+                return CommandResult::Usage("/clan transfer <player:word>".to_owned());
+            };
+            let Some(target) = resolve_player(server, raw) else {
+                return reply(sink, Err(ClanError::TargetNotInClan));
+            };
+            reply(
+                sink,
+                service
+                    .transfer(player, target)
+                    .map(|name| format!("Transferred leadership of clan '{name}'.")),
+            )
+        }
+        "tag" => {
+            let tag = ctx
+                .args
+                .iter()
+                .skip(1)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(" ");
+            reply(
+                sink,
+                service.set_tag(player, &tag).map(|tag| {
+                    if tag.is_empty() {
+                        "Cleared clan tag.".to_owned()
+                    } else {
+                        format!("Clan tag set to [{tag}].")
+                    }
+                }),
+            )
+        }
+        "sethome" => {
+            let mut location = None;
+            server.with_player(player, &mut |self_player| {
+                location = Some(self_player.location());
+            });
+            let Some(location) = location else {
+                return reply(sink, Err(ClanError::PlayerOffline));
+            };
+            reply(
+                sink,
+                service
+                    .set_home(player, &location)
+                    .map(|()| "Clan home set.".to_owned()),
+            )
+        }
+        "home" => match service.clan_home(player) {
+            Ok(home) => {
+                let location = match home.to_location() {
+                    Ok(location) => location,
+                    Err(err) => return reply(sink, Err(err)),
+                };
+                let mut ok = false;
+                server.with_player(player, &mut |self_player| {
+                    ok = self_player.teleport(location.clone()).is_ok();
+                });
+                if ok {
+                    reply(sink, Ok("Teleported to clan home.".to_owned()))
+                } else {
+                    reply(sink, Err(ClanError::PlayerOffline))
+                }
+            }
+            Err(err) => reply(sink, Err(err)),
+        },
+        "stats" => match service.clan_of(player) {
+            Some(name) => match service.clan_info(&name) {
+                Some(view) => {
+                    let message = format!(
+                        "Clan '{}' [{}] members={} bank={} allies={} rivals={} deposits={} withdrawals={} messages={} invites={} kicks={}",
+                        view.name,
+                        if view.tag.is_empty() { "-" } else { &view.tag },
+                        view.members.len(),
+                        view.bank,
+                        view.allies.len(),
+                        view.rivals.len(),
+                        view.stats.deposits,
+                        view.stats.withdrawals,
+                        view.stats.chat_messages,
+                        view.stats.invites_sent,
+                        view.stats.members_kicked
+                    );
+                    reply(sink, Ok(message))
+                }
+                None => reply(sink, Err(ClanError::ClanNotFound)),
+            },
+            None => reply(sink, Err(ClanError::NotInClan)),
+        },
+        "reload" => {
+            let store =
+                sunrise_plugin_sdk::config::ScopedConfigStore::new(server.config(), PLUGIN_NAME);
+            match service.reload_config(&store) {
+                Ok(config) => {
+                    let message = format!(
+                        "Reloaded config: max_clans={} max_members={} max_bank={} allow_home={}",
+                        config.max_clans, config.max_members, config.max_bank, config.allow_home
+                    );
+                    reply(sink, Ok(message))
+                }
+                Err(err) => {
+                    let full = format!("{CLAN_PREFIX} Reload failed: {err}");
+                    sink.send_message(&full);
+                    CommandResult::Error(full)
+                }
+            }
         }
         "chat" => {
             let message = ctx
@@ -801,6 +1713,29 @@ impl Plugin for SunriseClansPlugin {
     }
 
     fn on_enable(&mut self, ctx: &mut PluginContext<'_>) -> SdkResult<()> {
+        let config_result = {
+            let store = ctx.config();
+            let loaded = load_config(&store);
+            if !store.exists(CONFIG_PATH) {
+                let config = ClansConfig::default().normalized();
+                save_config(&store, &config)?;
+                Ok(config)
+            } else {
+                loaded
+            }
+        };
+        match config_result {
+            Ok(config) => self.service.replace_config(config),
+            Err(err) => ctx.logger().warn(
+                PLUGIN_NAME,
+                &format!("failed to load config, using defaults: {err}"),
+            ),
+        }
+        self.service.set_data_dir(ctx.data_dir());
+        if let Err(err) = self.service.load_state() {
+            ctx.logger()
+                .warn(PLUGIN_NAME, &format!("failed to load state: {err}"));
+        }
         register_commands(ctx, Arc::clone(&self.service))?;
         ctx.register_service(Arc::clone(&self.service))?;
         ctx.logger().info(PLUGIN_NAME, "enabled");
@@ -808,6 +1743,18 @@ impl Plugin for SunriseClansPlugin {
     }
 
     fn on_disable(&mut self, ctx: &mut PluginContext<'_>) -> SdkResult<()> {
+        let persist_result = {
+            let store = ctx.config();
+            self.service.persist_config(&store)
+        };
+        if let Err(err) = persist_result {
+            ctx.logger()
+                .warn(PLUGIN_NAME, &format!("failed to persist config: {err}"));
+        }
+        if let Err(err) = self.service.persist_state() {
+            ctx.logger()
+                .warn(PLUGIN_NAME, &format!("failed to persist state: {err}"));
+        }
         ctx.logger().info(PLUGIN_NAME, "disabled");
         Ok(())
     }
@@ -921,5 +1868,83 @@ mod tests {
         assert!(manager.enable_plugin(PLUGIN_NAME, &mut host).is_ok());
         assert_eq!(manager.state(PLUGIN_NAME), Some(&PluginState::Enabled));
         assert!(manager.disable_plugin(PLUGIN_NAME, &mut host).is_ok());
+    }
+
+    #[test]
+    fn invites_kick_promote_transfer_tag_home_and_stats() {
+        let service = ClanService::new();
+        let leader = PlayerId::new(1);
+        let member = PlayerId::new(2);
+        let recruit = PlayerId::new(3);
+        ok(service.create_clan(leader, "alpha"));
+        ok(service.invite(leader, member));
+        assert_eq!(service.invites_for(member), vec!["alpha".to_owned()]);
+        ok(service.accept_invite(member, Some("alpha")));
+        assert_eq!(service.clan_of(member).as_deref(), Some("alpha"));
+        ok(service.invite(leader, recruit));
+        ok(service.accept_invite(recruit, None));
+        ok(service.set_role(leader, member, Role::Officer));
+        ok(service.kick(member, recruit));
+        assert_eq!(service.clan_of(recruit), None);
+        assert_eq!(service.set_tag(member, "alp1"), Ok("ALP1".to_owned()));
+        let world = ok(WorldId::new("overworld"));
+        let home = Location::new(world, 1.0, 64.0, 2.0, 0.0, 0.0);
+        ok(service.set_home(leader, &home));
+        assert_eq!(
+            ok(service.clan_home(member)),
+            ClanHome::from_location(&home)
+        );
+        ok(service.transfer(leader, member));
+        let info = ok(service.clan_info("alpha").ok_or("missing"));
+        assert_eq!(info.leader, member);
+        assert_eq!(info.members.get(&leader), Some(&Role::Officer));
+        assert_eq!(info.members.get(&member), Some(&Role::Leader));
+        assert_eq!(info.tag, "ALP1");
+        let (line, _) = ok(service.send_clan_chat(member, "Bob", "hello"));
+        assert!(line.starts_with("[Clan:alpha][ALP1] Bob:"));
+        ok(service.deposit(leader, 50));
+        let info = ok(service.clan_info("alpha").ok_or("missing"));
+        assert_eq!(info.stats.invites_sent, 2);
+        assert_eq!(info.stats.members_kicked, 1);
+        assert_eq!(info.stats.deposits, 50);
+        assert_eq!(info.stats.chat_messages, 1);
+    }
+
+    #[test]
+    fn crash_restart_restores_clans_bank_invites_and_home() {
+        let dir =
+            std::env::temp_dir().join(format!("sunrise-clans-restart-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        ok(std::fs::create_dir_all(&dir));
+        let service = ClanService::new();
+        service.set_data_dir(dir.clone());
+        let leader = PlayerId::new(1);
+        let member = PlayerId::new(2);
+        let pending = PlayerId::new(3);
+        ok(service.create_clan(leader, "restart_clan"));
+        ok(service.invite(leader, member));
+        ok(service.accept_invite(member, None));
+        ok(service.invite(leader, pending));
+        ok(service.set_tag(leader, "RST"));
+        let world = ok(WorldId::new("overworld"));
+        ok(service.set_home(leader, &Location::new(world, 4.0, 70.0, -3.0, 0.0, 0.0)));
+        ok(service.deposit(leader, 125));
+        ok(service.persist_state());
+
+        let restarted = ClanService::new();
+        restarted.set_data_dir(dir.clone());
+        assert!(ok(restarted.load_state()));
+        let info = ok(restarted.clan_info("restart_clan").ok_or("missing"));
+        assert_eq!(info.leader, leader);
+        assert_eq!(info.members.get(&member), Some(&Role::Member));
+        assert_eq!(info.bank, 125);
+        assert_eq!(info.tag, "RST");
+        assert!(info.home.is_some());
+        assert_eq!(
+            restarted.invites_for(pending),
+            vec!["restart_clan".to_owned()]
+        );
+        assert_eq!(restarted.clan_of(member).as_deref(), Some("restart_clan"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

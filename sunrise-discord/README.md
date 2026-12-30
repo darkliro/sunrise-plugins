@@ -10,7 +10,7 @@ the Sunrise SDK.
 
 ## Overview
 
-Bidirectional Discord chat bridge with join, leave, death and advancement alerts, a staff console channel and /discord link codes.
+Bidirectional Discord chat bridge with off-tick HTTPS webhook delivery, join, leave, death and advancement alerts, chat relay, a staff console channel, /discord link codes and crash-safe atomic links/config persistence. Credentials are loaded fail-closed from a 0600 regular non-symlink file and are redacted from logs and snapshots.
 
 ## Building and testing
 

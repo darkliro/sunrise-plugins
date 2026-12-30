@@ -6,17 +6,22 @@ use std::fmt;
 use std::fs;
 use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::thread::JoinHandle;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use sunrise_plugin_sdk::admin_panel::{PanelDescriptor, PanelWidget};
 use sunrise_plugin_sdk::command::{CommandContext, CommandSpec};
 use sunrise_plugin_sdk::component::Component;
+use sunrise_plugin_sdk::config::ConfigStore;
 use sunrise_plugin_sdk::error::{SdkError, SdkResult};
 use sunrise_plugin_sdk::event::EventPriority;
-use sunrise_plugin_sdk::events::player::{PlayerDeathEvent, PlayerJoinEvent, PlayerQuitEvent};
+use sunrise_plugin_sdk::events::player::{
+    AsyncChatEvent, PlayerDeathEvent, PlayerJoinEvent, PlayerQuitEvent,
+};
 use sunrise_plugin_sdk::identity::PlayerId;
 use sunrise_plugin_sdk::plugin::{ApiVersion, CommandResult, PluginMeta};
 use sunrise_plugin_sdk::prelude::{Plugin, PluginContext};
@@ -24,9 +29,15 @@ use sunrise_plugin_sdk::prelude::{Plugin, PluginContext};
 pub const PLUGIN_NAME: &str = "sunrise-discord";
 pub const COMMAND_NAME: &str = "discord";
 pub const SECRETS_FILE: &str = "discord-credentials.toml";
+pub const CONFIG_PATH: &str = "discord.toml";
+pub const STATE_FILE: &str = "discord-state.json";
 pub const LINK_CODE_TTL_MS: u64 = 10 * 60 * 1_000;
 const MAX_SECRET_FILE_BYTES: u64 = 16 * 1024;
 const MAX_OUTBOUND: usize = 64;
+const STATE_VERSION: u32 = 1;
+
+mod storage;
+use crate::storage::{atomic_write, confined_read_path, confined_write_path};
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct SecretString(String);
@@ -224,7 +235,145 @@ impl Default for BridgeConfig {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+/// Loads `discord.toml` from the plugin-scoped store, returning defaults when absent.
+pub fn load_config(store: &dyn ConfigStore) -> SdkResult<BridgeConfig> {
+    match store.load_raw(CONFIG_PATH)? {
+        Some(raw) => toml::from_str::<BridgeConfig>(&raw)
+            .map_err(|err| SdkError::ConfigError(format!("invalid {CONFIG_PATH}: {err}"))),
+        None => Ok(BridgeConfig::default()),
+    }
+}
+
+/// Serializes and stores the bridge configuration atomically through `ConfigStore`.
+pub fn save_config(store: &dyn ConfigStore, config: &BridgeConfig) -> SdkResult<()> {
+    let raw = toml::to_string(config)
+        .map_err(|err| SdkError::ConfigError(format!("failed to render {CONFIG_PATH}: {err}")))?;
+    store.save_raw(CONFIG_PATH, &raw)
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct StoredLink {
+    player: PlayerId,
+    discord_id: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct StoredLinkCode {
+    code: String,
+    player: PlayerId,
+    expires_at_ms: u64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct StoredState {
+    #[serde(default)]
+    version: u32,
+    #[serde(default)]
+    links: Vec<StoredLink>,
+    #[serde(default)]
+    link_codes: Vec<StoredLinkCode>,
+    #[serde(default)]
+    stats: DiscordStats,
+    #[serde(default)]
+    code_counter: u64,
+}
+
+/// Transport abstraction so webhook delivery stays off the server tick thread and testable.
+pub trait WebhookTransport: Send + Sync {
+    fn post_json(&self, url: &str, body: &str) -> Result<(), String>;
+}
+
+pub struct UreqWebhookTransport {
+    agent: ureq::Agent,
+}
+
+impl UreqWebhookTransport {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            agent: ureq::AgentBuilder::new()
+                .timeout(Duration::from_secs(8))
+                .build(),
+        }
+    }
+}
+
+impl Default for UreqWebhookTransport {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WebhookTransport for UreqWebhookTransport {
+    fn post_json(&self, url: &str, body: &str) -> Result<(), String> {
+        match self
+            .agent
+            .post(url)
+            .set("Content-Type", "application/json")
+            .send_string(body)
+        {
+            Ok(_) => Ok(()),
+            Err(ureq::Error::Status(code, _)) => Err(format!("webhook returned HTTP {code}")),
+            Err(_) => Err("webhook request failed".to_owned()),
+        }
+    }
+}
+
+struct WebhookJob {
+    url: String,
+    body: String,
+}
+
+struct WebhookDispatcher {
+    sender: Mutex<Option<Sender<WebhookJob>>>,
+    worker: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl WebhookDispatcher {
+    fn new() -> Self {
+        Self {
+            sender: Mutex::new(None),
+            worker: Mutex::new(None),
+        }
+    }
+
+    fn start(&self, transport: Arc<dyn WebhookTransport>) {
+        self.stop();
+        let (tx, rx) = mpsc::channel::<WebhookJob>();
+        let handle = std::thread::Builder::new()
+            .name("sunrise-discord-webhook".to_owned())
+            .spawn(move || {
+                while let Ok(job) = rx.recv() {
+                    let _ = transport.post_json(&job.url, &job.body);
+                }
+            });
+        if let Ok(handle) = handle {
+            *self.sender.lock().unwrap_or_else(PoisonError::into_inner) = Some(tx);
+            *self.worker.lock().unwrap_or_else(PoisonError::into_inner) = Some(handle);
+        }
+    }
+
+    fn stop(&self) {
+        *self.sender.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        let _ = self
+            .worker
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+    }
+
+    fn enqueue(&self, url: &str, body: String) {
+        let sender = self.sender.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(sender) = sender.as_ref() {
+            let _ = sender.send(WebhookJob {
+                url: url.to_owned(),
+                body,
+            });
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiscordStats {
     pub game_relays: u64,
     pub discord_relays: u64,
@@ -273,6 +422,10 @@ struct ServiceState {
 pub struct DiscordService {
     state: Mutex<ServiceState>,
     clock: Arc<dyn Fn() -> u64 + Send + Sync>,
+    data_dir: Mutex<Option<PathBuf>>,
+    write_lock: Arc<Mutex<()>>,
+    last_written_revision: Arc<Mutex<u64>>,
+    webhook: WebhookDispatcher,
 }
 
 impl DiscordService {
@@ -295,11 +448,173 @@ impl DiscordService {
                 code_counter: 0,
             }),
             clock,
+            data_dir: Mutex::new(None),
+            write_lock: Arc::new(Mutex::new(())),
+            last_written_revision: Arc::new(Mutex::new(0)),
+            webhook: WebhookDispatcher::new(),
         }
     }
 
     fn lock(&self) -> MutexGuard<'_, ServiceState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Sets the confined plugin data directory used to persist links and counters.
+    pub fn set_data_dir(&self, dir: PathBuf) {
+        *self.data_dir.lock().unwrap_or_else(PoisonError::into_inner) = Some(dir);
+    }
+
+    /// Starts the off-tick webhook worker with the given transport.
+    pub fn start_webhook_dispatch(&self, transport: Arc<dyn WebhookTransport>) {
+        self.webhook.start(transport);
+    }
+
+    /// Stops the off-tick webhook worker.
+    pub fn stop_webhook_dispatch(&self) {
+        self.webhook.stop();
+    }
+
+    pub fn reload_config(&self, store: &dyn ConfigStore) -> SdkResult<BridgeConfig> {
+        let config = load_config(store)?;
+        self.set_config(config.clone());
+        Ok(config)
+    }
+
+    pub fn persist_config(&self, store: &dyn ConfigStore) -> SdkResult<()> {
+        save_config(store, &self.config())
+    }
+
+    fn state_snapshot(&self) -> Option<(PathBuf, u64, StoredState)> {
+        let dir = self
+            .data_dir
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()?;
+        let state = self.lock();
+        let stored = StoredState {
+            version: STATE_VERSION,
+            links: state
+                .links
+                .iter()
+                .map(|(player, discord_id)| StoredLink {
+                    player: *player,
+                    discord_id: discord_id.clone(),
+                })
+                .collect(),
+            link_codes: state
+                .link_codes
+                .iter()
+                .map(|(code, entry)| StoredLinkCode {
+                    code: code.clone(),
+                    player: entry.player,
+                    expires_at_ms: entry.expires_at_ms,
+                })
+                .collect(),
+            stats: state.stats.clone(),
+            code_counter: state.code_counter,
+        };
+        Some((dir, state.revision, stored))
+    }
+
+    /// Restores persisted links, pending codes and counters after a crash or restart.
+    pub fn load_state(&self) -> Result<bool, String> {
+        let Some(dir) = self
+            .data_dir
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+        else {
+            return Ok(false);
+        };
+        let path = confined_read_path(&dir, Path::new(STATE_FILE))
+            .map_err(|err| format!("resolve {STATE_FILE}: {err}"))?;
+        if !path.exists() {
+            return Ok(false);
+        }
+        let bytes = fs::read(&path).map_err(|err| format!("read {}: {err}", path.display()))?;
+        let stored: StoredState =
+            serde_json::from_slice(&bytes).map_err(|err| format!("parse {STATE_FILE}: {err}"))?;
+        if stored.version != STATE_VERSION {
+            return Err(format!(
+                "unsupported {STATE_FILE} version {} (expected {STATE_VERSION})",
+                stored.version
+            ));
+        }
+        let mut state = self.lock();
+        state.links = stored
+            .links
+            .into_iter()
+            .filter(|link| valid_secret_component(&link.discord_id))
+            .map(|link| (link.player, link.discord_id))
+            .collect();
+        state.link_codes = stored
+            .link_codes
+            .into_iter()
+            .filter(|entry| !entry.code.trim().is_empty())
+            .map(|entry| {
+                (
+                    entry.code,
+                    LinkCode {
+                        player: entry.player,
+                        expires_at_ms: entry.expires_at_ms,
+                    },
+                )
+            })
+            .collect();
+        state.stats = stored.stats;
+        state.code_counter = stored.code_counter;
+        state.revision = state.revision.saturating_add(1);
+        Ok(true)
+    }
+
+    /// Atomically persists links and counters without holding the state mutex.
+    pub fn persist_state(&self) -> Result<(), String> {
+        let Some((dir, revision, stored)) = self.state_snapshot() else {
+            return Ok(());
+        };
+        let _guard = self
+            .write_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut last = self
+            .last_written_revision
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if revision < *last {
+            return Ok(());
+        }
+        let bytes =
+            serde_json::to_vec(&stored).map_err(|err| format!("serialize {STATE_FILE}: {err}"))?;
+        let path = confined_write_path(&dir, Path::new(STATE_FILE))
+            .map_err(|err| format!("resolve {STATE_FILE}: {err}"))?;
+        atomic_write(&path, &bytes).map_err(|err| format!("write {}: {err}", path.display()))?;
+        *last = revision;
+        Ok(())
+    }
+
+    /// Persists state on a background thread off the tick/event path.
+    pub fn persist_state_async(&self) {
+        let Some((dir, revision, stored)) = self.state_snapshot() else {
+            return;
+        };
+        let write_lock = Arc::clone(&self.write_lock);
+        let last_written = Arc::clone(&self.last_written_revision);
+        std::thread::spawn(move || {
+            let _guard = write_lock.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut last = last_written.lock().unwrap_or_else(PoisonError::into_inner);
+            if revision < *last {
+                return;
+            }
+            let Ok(bytes) = serde_json::to_vec(&stored) else {
+                return;
+            };
+            let Ok(path) = confined_write_path(&dir, Path::new(STATE_FILE)) else {
+                return;
+            };
+            if atomic_write(&path, &bytes).is_ok() {
+                *last = revision;
+            }
+        });
     }
 
     fn now(&self) -> u64 {
@@ -328,7 +643,16 @@ impl DiscordService {
         self.lock().credentials.is_some()
     }
 
-    fn push_outbound(state: &mut ServiceState, line: String) {
+    fn push_outbound(&self, state: &mut ServiceState, line: String) {
+        if let Some(url) = state
+            .credentials
+            .as_ref()
+            .and_then(|creds| creds.webhook_url.as_ref())
+            .map(SecretString::expose_for_transport)
+            && let Ok(body) = serde_json::to_string(&serde_json::json!({ "content": line }))
+        {
+            self.webhook.enqueue(url, body);
+        }
         if state.outbound.len() >= MAX_OUTBOUND {
             state.outbound.pop_front();
         }
@@ -344,7 +668,7 @@ impl DiscordService {
         }
         state.stats.alerts = state.stats.alerts.saturating_add(1);
         let line = format!("[Discord] + {name} joined the server");
-        Self::push_outbound(&mut state, line);
+        self.push_outbound(&mut state, line);
     }
 
     pub fn record_leave(&self, player: PlayerId, name: &str) {
@@ -356,7 +680,7 @@ impl DiscordService {
         }
         state.stats.alerts = state.stats.alerts.saturating_add(1);
         let line = format!("[Discord] - {name} left the server");
-        Self::push_outbound(&mut state, line);
+        self.push_outbound(&mut state, line);
     }
 
     pub fn record_death(&self, player: PlayerId, name: &str) {
@@ -368,7 +692,7 @@ impl DiscordService {
         }
         state.stats.alerts = state.stats.alerts.saturating_add(1);
         let line = format!("[Discord] ! {name} died");
-        Self::push_outbound(&mut state, line);
+        self.push_outbound(&mut state, line);
     }
 
     pub fn record_advancement(&self, player: PlayerId, name: &str, advancement: &str) {
@@ -382,7 +706,7 @@ impl DiscordService {
         }
         state.stats.alerts = state.stats.alerts.saturating_add(1);
         let line = format!("[Discord] * {name} made advancement: {advancement}");
-        Self::push_outbound(&mut state, line);
+        self.push_outbound(&mut state, line);
     }
 
     pub fn relay_game_chat(&self, sender: &str, message: &str) -> Option<String> {
@@ -392,7 +716,7 @@ impl DiscordService {
         }
         let line = format!("[{sender}] {message}");
         state.stats.game_relays = state.stats.game_relays.saturating_add(1);
-        Self::push_outbound(&mut state, line.clone());
+        self.push_outbound(&mut state, line.clone());
         Some(line)
     }
 
@@ -416,30 +740,34 @@ impl DiscordService {
         }
         state.stats.staff_commands = state.stats.staff_commands.saturating_add(1);
         let line = format!("[staff-console] {actor}: {command}");
-        Self::push_outbound(&mut state, line.clone());
+        self.push_outbound(&mut state, line.clone());
         Some(line)
     }
 
     pub fn begin_link(&self, player: PlayerId) -> String {
         let now = self.now();
-        let mut state = self.lock();
-        state.code_counter = state.code_counter.wrapping_add(1);
-        let raw = player
-            .to_string()
-            .bytes()
-            .fold(state.code_counter, |acc, byte| {
-                acc.wrapping_mul(131).wrapping_add(u64::from(byte))
-            });
-        let code = format!("SUN-{:08X}", (raw ^ now) & 0xFFFF_FFFF);
-        state.link_codes.insert(
-            code.clone(),
-            LinkCode {
-                player,
-                expires_at_ms: now.saturating_add(LINK_CODE_TTL_MS),
-            },
-        );
-        state.stats.link_codes_issued = state.stats.link_codes_issued.saturating_add(1);
-        state.revision = state.revision.saturating_add(1);
+        let code = {
+            let mut state = self.lock();
+            state.code_counter = state.code_counter.wrapping_add(1);
+            let raw = player
+                .to_string()
+                .bytes()
+                .fold(state.code_counter, |acc, byte| {
+                    acc.wrapping_mul(131).wrapping_add(u64::from(byte))
+                });
+            let code = format!("SUN-{:08X}", (raw ^ now) & 0xFFFF_FFFF);
+            state.link_codes.insert(
+                code.clone(),
+                LinkCode {
+                    player,
+                    expires_at_ms: now.saturating_add(LINK_CODE_TTL_MS),
+                },
+            );
+            state.stats.link_codes_issued = state.stats.link_codes_issued.saturating_add(1);
+            state.revision = state.revision.saturating_add(1);
+            code
+        };
+        self.persist_state_async();
         code
     }
 
@@ -450,17 +778,25 @@ impl DiscordService {
             return Err("Invalid link code or Discord ID.".to_owned());
         }
         let now = self.now();
-        let mut state = self.lock();
-        let Some(entry) = state.link_codes.remove(trimmed_code) else {
-            return Err("Unknown or expired link code.".to_owned());
+        let outcome = {
+            let mut state = self.lock();
+            let Some(entry) = state.link_codes.remove(trimmed_code) else {
+                return Err("Unknown or expired link code.".to_owned());
+            };
+            if entry.expires_at_ms <= now {
+                return Err("Unknown or expired link code.".to_owned());
+            }
+            state.links.insert(entry.player, trimmed_id.to_owned());
+            state.stats.linked_accounts = state.stats.linked_accounts.saturating_add(1);
+            state.revision = state.revision.saturating_add(1);
+            Ok(entry.player)
         };
-        if entry.expires_at_ms <= now {
-            return Err("Unknown or expired link code.".to_owned());
+        if let Ok(player) = outcome {
+            self.persist_state_async();
+            Ok(player)
+        } else {
+            outcome
         }
-        state.links.insert(entry.player, trimmed_id.to_owned());
-        state.stats.linked_accounts = state.stats.linked_accounts.saturating_add(1);
-        state.revision = state.revision.saturating_add(1);
-        Ok(entry.player)
     }
 
     #[must_use]
@@ -613,9 +949,23 @@ fn register_commands(ctx: &mut PluginContext<'_>, service: Arc<DiscordService>) 
                 CommandSpec::new("status")
                     .description("Show Discord bridge status")
                     .usage("/discord status"),
+            )
+            .subcommand(
+                CommandSpec::new("advancement")
+                    .description("Relay an advancement alert to Discord")
+                    .usage("/discord advancement <player> <advancement>")
+                    .arg(sunrise_plugin_sdk::command::ArgSpec::required("player"))
+                    .arg(sunrise_plugin_sdk::command::ArgSpec::required(
+                        "advancement",
+                    )),
+            )
+            .subcommand(
+                CommandSpec::new("reload")
+                    .description("Reload Discord bridge config")
+                    .usage("/discord reload"),
             ),
-        Box::new(move |command_ctx, _server, sink| {
-            handle_discord_command(&link_service, command_ctx, sink)
+        Box::new(move |command_ctx, server, sink| {
+            handle_discord_command(&link_service, command_ctx, server, sink)
         }),
     )?;
     Ok(())
@@ -624,6 +974,7 @@ fn register_commands(ctx: &mut PluginContext<'_>, service: Arc<DiscordService>) 
 fn handle_discord_command(
     service: &DiscordService,
     ctx: &CommandContext<'_>,
+    server: &mut dyn sunrise_plugin_sdk::prelude::ServerContext,
     sink: &mut dyn sunrise_plugin_sdk::actor::MessageSink,
 ) -> CommandResult {
     match ctx.args.first().map(String::as_str) {
@@ -664,8 +1015,51 @@ fn handle_discord_command(
             sink.send_message(&message);
             CommandResult::Ok(Some(message))
         }
+        Some("advancement") => {
+            let (Some(raw_player), Some(_)) = (ctx.args.get(1), ctx.args.get(2)) else {
+                let usage = "/discord advancement <player> <advancement>";
+                sink.send_message(usage);
+                return CommandResult::Usage(usage.to_owned());
+            };
+            let Some(target) = server
+                .player_by_name(raw_player)
+                .or_else(|| server.offline_player_by_name(raw_player).map(|p| p.id()))
+            else {
+                let message = format!("[Discord] Player '{raw_player}' was not found.");
+                sink.send_message(&message);
+                return CommandResult::Error(message);
+            };
+            let advancement = ctx.args[2..].join(" ");
+            service.record_advancement(target, raw_player, &advancement);
+            let message = format!("[Discord] Advancement relayed for {raw_player}.");
+            sink.send_message(&message);
+            CommandResult::Ok(Some(message))
+        }
+        Some("reload") => {
+            let store =
+                sunrise_plugin_sdk::config::ScopedConfigStore::new(server.config(), PLUGIN_NAME);
+            match service.reload_config(&store) {
+                Ok(config) => {
+                    let message = format!(
+                        "[Discord] Reloaded config: bridge={} alerts={}/{}/{}/{}",
+                        config.bridge_enabled,
+                        config.join_alerts,
+                        config.leave_alerts,
+                        config.death_alerts,
+                        config.advancement_alerts
+                    );
+                    sink.send_message(&message);
+                    CommandResult::Ok(Some(message))
+                }
+                Err(err) => {
+                    let message = format!("[Discord] Reload failed: {err}");
+                    sink.send_message(&message);
+                    CommandResult::Error(message)
+                }
+            }
+        }
         _ => {
-            let usage = "[Discord] Usage: /discord <link|status>".to_owned();
+            let usage = "[Discord] Usage: /discord <link|status|advancement|reload>".to_owned();
             sink.send_message(&usage);
             CommandResult::Usage(usage)
         }
@@ -697,6 +1091,15 @@ fn register_events(ctx: &mut PluginContext<'_>, service: Arc<DiscordService>) {
         let name = online_name(server, event.player);
         death_service.record_death(event.player, &name);
     });
+    let chat_service = Arc::clone(&service);
+    ctx.subscribe::<AsyncChatEvent>(EventPriority::Normal, move |event, server| {
+        if event.cancelled {
+            return;
+        }
+        let name = online_name(server, event.player);
+        let text = event.message.to_plain_text();
+        let _ = chat_service.relay_game_chat(&name, &text);
+    });
 }
 
 impl Plugin for SunriseDiscordPlugin {
@@ -715,6 +1118,31 @@ impl Plugin for SunriseDiscordPlugin {
                 )));
             }
         }
+        let config_result = {
+            let store = ctx.config();
+            let loaded = load_config(&store);
+            if !store.exists(CONFIG_PATH) {
+                let config = BridgeConfig::default();
+                save_config(&store, &config)?;
+                Ok(config)
+            } else {
+                loaded
+            }
+        };
+        match config_result {
+            Ok(config) => self.service.set_config(config),
+            Err(err) => ctx.logger().warn(
+                PLUGIN_NAME,
+                &format!("failed to load config, using defaults: {err}"),
+            ),
+        }
+        self.service.set_data_dir(ctx.data_dir());
+        if let Err(err) = self.service.load_state() {
+            ctx.logger()
+                .warn(PLUGIN_NAME, &format!("failed to load state: {err}"));
+        }
+        self.service
+            .start_webhook_dispatch(Arc::new(UreqWebhookTransport::new()));
         register_events(ctx, Arc::clone(&self.service));
         register_commands(ctx, Arc::clone(&self.service))?;
         ctx.register_service(Arc::clone(&self.service))?;
@@ -723,6 +1151,19 @@ impl Plugin for SunriseDiscordPlugin {
     }
 
     fn on_disable(&mut self, ctx: &mut PluginContext<'_>) -> SdkResult<()> {
+        self.service.stop_webhook_dispatch();
+        let persist_result = {
+            let store = ctx.config();
+            self.service.persist_config(&store)
+        };
+        if let Err(err) = persist_result {
+            ctx.logger()
+                .warn(PLUGIN_NAME, &format!("failed to persist config: {err}"));
+        }
+        if let Err(err) = self.service.persist_state() {
+            ctx.logger()
+                .warn(PLUGIN_NAME, &format!("failed to persist state: {err}"));
+        }
         ctx.logger().info(PLUGIN_NAME, "disabled");
         Ok(())
     }
@@ -898,5 +1339,88 @@ mod tests {
         assert!(manager.enable_plugin(PLUGIN_NAME, &mut host).is_ok());
         assert_eq!(manager.state(PLUGIN_NAME), Some(&PluginState::Enabled));
         assert!(manager.disable_plugin(PLUGIN_NAME, &mut host).is_ok());
+    }
+
+    struct MockTransport {
+        tx: std::sync::mpsc::Sender<(String, String, std::thread::ThreadId)>,
+    }
+
+    impl WebhookTransport for MockTransport {
+        fn post_json(&self, url: &str, body: &str) -> Result<(), String> {
+            let _ = self
+                .tx
+                .send((url.to_owned(), body.to_owned(), std::thread::current().id()));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn webhook_dispatch_runs_off_tick_and_posts_json() {
+        let dir = temp_dir("dispatch");
+        let path = dir.join(SECRETS_FILE);
+        write_secret_file(&path, &valid_toml(), 0o600);
+        let creds = ok(load_credentials(&path));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let service = DiscordService::new();
+        service.start_webhook_dispatch(Arc::new(MockTransport { tx }));
+        service.configure(creds);
+        service.record_join(PlayerId::new(7), "Alex");
+        let (url, body, thread_id) = ok(rx.recv_timeout(Duration::from_secs(2)));
+        assert_eq!(url, TEST_WEBHOOK);
+        let value: serde_json::Value = ok(serde_json::from_str(&body));
+        assert!(
+            value["content"]
+                .as_str()
+                .is_some_and(|line| line.contains("Alex joined"))
+        );
+        assert_ne!(thread_id, std::thread::current().id());
+        service.stop_webhook_dispatch();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn crash_restart_restores_links_and_config_round_trips() {
+        let dir = temp_dir("restart");
+        let path = dir.join(SECRETS_FILE);
+        write_secret_file(&path, &valid_toml(), 0o600);
+        let creds = ok(load_credentials(&path));
+        let service = DiscordService::new();
+        service.set_data_dir(dir.clone());
+        service.configure(creds);
+        let player = PlayerId::new(42);
+        let code = service.begin_link(player);
+        assert_eq!(ok(service.complete_link(&code, "discord-42")), player);
+        ok(service.persist_state());
+
+        let restarted = DiscordService::new();
+        restarted.set_data_dir(dir.clone());
+        assert!(ok(restarted.load_state()));
+        assert_eq!(
+            restarted.linked_discord_id(player).as_deref(),
+            Some("discord-42")
+        );
+
+        let store = sunrise_plugin_sdk::config::MemoryConfigStore::new();
+        let config = BridgeConfig {
+            join_alerts: false,
+            staff_console_enabled: false,
+            ..BridgeConfig::default()
+        };
+        ok(save_config(&store, &config));
+        assert_eq!(ok(load_config(&store)), config);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn state_paths_reject_traversal_and_symlinks() {
+        let dir = temp_dir("confined");
+        ok(fs::create_dir_all(dir.join("real")));
+        ok(std::os::unix::fs::symlink(
+            dir.join("real"),
+            dir.join("link"),
+        ));
+        assert!(crate::storage::confined_write_path(&dir, Path::new("../escape.json")).is_err());
+        assert!(crate::storage::confined_write_path(&dir, Path::new("link/state.json")).is_err());
+        let _ = fs::remove_dir_all(&dir);
     }
 }
