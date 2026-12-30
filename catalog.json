@@ -349,6 +349,345 @@
       "sdk_tag": "v8.2.0",
       "api": "0.2",
       "license": "PolyForm-Shield-1.0.0"
+    },
+    {
+      "id": "sunrise-discord",
+      "name": "Sunrise Discord",
+      "category": "chat",
+      "categories": [
+        "chat",
+        "management"
+      ],
+      "description": "Bidirectional Discord chat bridge with alerts, staff console and account linking",
+      "repo": "https://github.com/darkliro/sunrise-plugins",
+      "version": "0.1.0",
+      "tag": "v0.1.0",
+      "release_url": "https://github.com/darkliro/sunrise-plugins/releases/tag/v0.1.0",
+      "smod_url": "https://github.com/darkliro/sunrise-plugins/releases/download/v0.1.0/sunrise-discord-v0.1.0.smod",
+      "sha256": "ae49e69fe54c543b855d07fe2b0a56a46ff783d4fb4a1b7f1c640f3f4c754552",
+      "sdk_tag": "v8.2.0",
+      "api": "0.2",
+      "license": "PolyForm-Shield-1.0.0",
+      "panel_snapshot": true
+    },
+    {
+      "id": "sunrise-clans",
+      "name": "Sunrise Clans",
+      "category": "social",
+      "categories": [
+        "social",
+        "management"
+      ],
+      "description": "Clans with roles, clan chat, allies, rivals and a shared clan bank",
+      "repo": "https://github.com/darkliro/sunrise-plugins",
+      "version": "0.1.0",
+      "tag": "v0.1.0",
+      "release_url": "https://github.com/darkliro/sunrise-plugins/releases/tag/v0.1.0",
+      "smod_url": "https://github.com/darkliro/sunrise-plugins/releases/download/v0.1.0/sunrise-clans-v0.1.0.smod",
+      "sha256": "20a67072b755bd2b3c89f7a1f6754676da9f218b6c6449d994b2202fe17edeb4",
+      "sdk_tag": "v8.2.0",
+      "api": "0.2",
+      "license": "PolyForm-Shield-1.0.0",
+      "panel_snapshot": true
+    },
+    {
+      "id": "sunrise-friends",
+      "name": "Sunrise Friends",
+      "category": "social",
+      "categories": [
+        "social"
+      ],
+      "description": "Friend requests, online status and cooldown-limited friend teleports",
+      "repo": "https://github.com/darkliro/sunrise-plugins",
+      "version": "0.1.0",
+      "tag": "v0.1.0",
+      "release_url": "https://github.com/darkliro/sunrise-plugins/releases/tag/v0.1.0",
+      "smod_url": "https://github.com/darkliro/sunrise-plugins/releases/download/v0.1.0/sunrise-friends-v0.1.0.smod",
+      "sha256": "e1bfaf993cedd103bd74743e8d22b56030afeabc52f5333d0bfc9a68dce7409e",
+      "sdk_tag": "v8.2.0",
+      "api": "0.2",
+      "license": "PolyForm-Shield-1.0.0",
+      "panel_snapshot": true
+    },
+    {
+      "id": "sunrise-mail",
+      "name": "Sunrise Mail",
+      "category": "social",
+      "categories": [
+        "social",
+        "management"
+      ],
+      "description": "Offline player mail inbox and periodic server announcements",
+      "repo": "https://github.com/darkliro/sunrise-plugins",
+      "version": "0.1.0",
+      "tag": "v0.1.0",
+      "release_url": "https://github.com/darkliro/sunrise-plugins/releases/tag/v0.1.0",
+      "smod_url": "https://github.com/darkliro/sunrise-plugins/releases/download/v0.1.0/sunrise-mail-v0.1.0.smod",
+      "sha256": "a968742f741cf902744fef4f3ae40649ee7cfe769a9dbef4307b55dd23c51dda",
+      "sdk_tag": "v8.2.0",
+      "api": "0.2",
+      "license": "PolyForm-Shield-1.0.0",
+      "panel_snapshot": true
+    },
+    {
+      "id": "sunrise-voting",
+      "name": "Sunrise Voting",
+      "category": "economy",
+      "categories": [
+        "economy",
+        "social"
+      ],
+      "description": "NuVotifier-compatible vote intake with HMAC verification, rewards, streaks and vote parties",
+      "repo": "https://github.com/darkliro/sunrise-plugins",
+      "version": "0.1.0",
+      "tag": "v0.1.0",
+      "release_url": "https://github.com/darkliro/sunrise-plugins/releases/tag/v0.1.0",
+      "smod_url": "https://github.com/darkliro/sunrise-plugins/releases/download/v0.1.0/sunrise-voting-v0.1.0.smod",
+      "sha256": "4b5254d688100a2d1e874a5b7c605dbb016d8cdf064f349a8f4f3214ee7e3159",
+      "sdk_tag": "v8.2.0",
+      "api": "0.2",
+      "license": "PolyForm-Shield-1.0.0",
+      "panel_snapshot": true
+    },
+    {
+      "id": "sunrise-skills",
+      "name": "Sunrise Skills",
+      "category": "gameplay",
+      "categories": [
+        "gameplay",
+        "rpg"
+      ],
+      "description": "RPG skills with XP curves, levels, active and passive perks, /skills and /mctop",
+      "repo": "https://github.com/darkliro/sunrise-plugins",
+      "version": "0.1.0",
+      "tag": "v0.1.0",
+      "release_url": "https://github.com/darkliro/sunrise-plugins/releases/tag/v0.1.0",
+      "smod_url": "https://github.com/darkliro/sunrise-plugins/releases/download/v0.1.0/sunrise-skills-v0.1.0.smod",
+      "sha256": "34990f4238468e543995839c19163515094ff71f1d530b46bbedc687b5f885da",
+      "sdk_tag": "v8.2.0",
+      "api": "0.2",
+      "license": "PolyForm-Shield-1.0.0",
+      "panel_snapshot": true
+    },
+    {
+      "id": "sunrise-jobs",
+      "name": "Sunrise Jobs",
+      "category": "economy",
+      "categories": [
+        "economy",
+        "jobs"
+      ],
+      "description": "Jobs with payouts, job levels and anti-farm rate limits for Miner, Woodcutter, Hunter, Farmer and Builder",
+      "repo": "https://github.com/darkliro/sunrise-plugins",
+      "version": "0.1.0",
+      "tag": "v0.1.0",
+      "release_url": "https://github.com/darkliro/sunrise-plugins/releases/tag/v0.1.0",
+      "smod_url": "https://github.com/darkliro/sunrise-plugins/releases/download/v0.1.0/sunrise-jobs-v0.1.0.smod",
+      "sha256": "0e9b2911063e0ca9c6587f2e19359984ad4e524c4328ee60f5ce6f9bb3b80f91",
+      "sdk_tag": "v8.2.0",
+      "api": "0.2",
+      "license": "PolyForm-Shield-1.0.0",
+      "panel_snapshot": true
+    },
+    {
+      "id": "sunrise-crates",
+      "name": "Sunrise Crates",
+      "category": "economy",
+      "categories": [
+        "economy",
+        "rewards"
+      ],
+      "description": "Virtual and physical keys, weighted loot crates, preview, broadcast announcements and open history",
+      "repo": "https://github.com/darkliro/sunrise-plugins",
+      "version": "0.1.0",
+      "tag": "v0.1.0",
+      "release_url": "https://github.com/darkliro/sunrise-plugins/releases/tag/v0.1.0",
+      "smod_url": "https://github.com/darkliro/sunrise-plugins/releases/download/v0.1.0/sunrise-crates-v0.1.0.smod",
+      "sha256": "dcaf9c53549638f0af88e766d6149d3d98878dc35df3c9402708c08a585d09ab",
+      "sdk_tag": "v8.2.0",
+      "api": "0.2",
+      "license": "PolyForm-Shield-1.0.0",
+      "panel_snapshot": true
+    },
+    {
+      "id": "sunrise-quests",
+      "name": "Sunrise Quests",
+      "category": "gameplay",
+      "categories": [
+        "gameplay",
+        "quests"
+      ],
+      "description": "Daily and weekly quests for break, kill, craft and visit objectives with rewards",
+      "repo": "https://github.com/darkliro/sunrise-plugins",
+      "version": "0.1.0",
+      "tag": "v0.1.0",
+      "release_url": "https://github.com/darkliro/sunrise-plugins/releases/tag/v0.1.0",
+      "smod_url": "https://github.com/darkliro/sunrise-plugins/releases/download/v0.1.0/sunrise-quests-v0.1.0.smod",
+      "sha256": "898f3622d3854d1674fbb173d3a9e14ce22da5c8005e146e030ec741b6ef2a8f",
+      "sdk_tag": "v8.2.0",
+      "api": "0.2",
+      "license": "PolyForm-Shield-1.0.0",
+      "panel_snapshot": true
+    },
+    {
+      "id": "sunrise-chestshop",
+      "name": "Sunrise ChestShop",
+      "category": "economy",
+      "categories": [
+        "economy",
+        "trading"
+      ],
+      "description": "Player-to-player chest shops with prices, stock, owner protection, tax and /shop",
+      "repo": "https://github.com/darkliro/sunrise-plugins",
+      "version": "0.1.0",
+      "tag": "v0.1.0",
+      "release_url": "https://github.com/darkliro/sunrise-plugins/releases/tag/v0.1.0",
+      "smod_url": "https://github.com/darkliro/sunrise-plugins/releases/download/v0.1.0/sunrise-chestshop-v0.1.0.smod",
+      "sha256": "778c69c2b758aae2ec66126d17bf98e7105759018554a1bdc7b2e53a4c8cb46c",
+      "sdk_tag": "v8.2.0",
+      "api": "0.2",
+      "license": "PolyForm-Shield-1.0.0",
+      "panel_snapshot": true
+    },
+    {
+      "id": "sunrise-rtp",
+      "name": "Sunrise RTP",
+      "category": "gameplay",
+      "categories": [
+        "gameplay",
+        "rpg"
+      ],
+      "description": "Safe random teleport with configurable radius, world border, biome filters, cooldown, cost and /rtp",
+      "repo": "https://github.com/darkliro/sunrise-plugins",
+      "version": "0.1.0",
+      "tag": "v0.1.0",
+      "release_url": "https://github.com/darkliro/sunrise-plugins/releases/tag/v0.1.0",
+      "smod_url": "https://github.com/darkliro/sunrise-plugins/releases/download/v0.1.0/sunrise-rtp-v0.1.0.smod",
+      "sha256": "5cbdf3f65b75b31f5add415dd76d0f5a8f721db677195b5a03e5373c22772163",
+      "sdk_tag": "v8.2.0",
+      "api": "0.2",
+      "license": "PolyForm-Shield-1.0.0",
+      "panel_snapshot": true
+    },
+    {
+      "id": "sunrise-graves",
+      "name": "Sunrise Graves",
+      "category": "gameplay",
+      "categories": [
+        "gameplay",
+        "rpg"
+      ],
+      "description": "Secure death graves with expiry timer, owner/unlock key access, item recovery and /grave",
+      "repo": "https://github.com/darkliro/sunrise-plugins",
+      "version": "0.1.0",
+      "tag": "v0.1.0",
+      "release_url": "https://github.com/darkliro/sunrise-plugins/releases/tag/v0.1.0",
+      "smod_url": "https://github.com/darkliro/sunrise-plugins/releases/download/v0.1.0/sunrise-graves-v0.1.0.smod",
+      "sha256": "e3bec3a0743ae8b7bd9911c136abb2408ab9e6f47e92fc01cd123cc64888ea33",
+      "sdk_tag": "v8.2.0",
+      "api": "0.2",
+      "license": "PolyForm-Shield-1.0.0",
+      "panel_snapshot": true
+    },
+    {
+      "id": "sunrise-backpacks",
+      "name": "Sunrise Backpacks",
+      "category": "gameplay",
+      "categories": [
+        "gameplay",
+        "management"
+      ],
+      "description": "Persistent permission-sized backpacks with item stacking, slot limits, persistence and /bp",
+      "repo": "https://github.com/darkliro/sunrise-plugins",
+      "version": "0.1.0",
+      "tag": "v0.1.0",
+      "release_url": "https://github.com/darkliro/sunrise-plugins/releases/tag/v0.1.0",
+      "smod_url": "https://github.com/darkliro/sunrise-plugins/releases/download/v0.1.0/sunrise-backpacks-v0.1.0.smod",
+      "sha256": "406ece7858f12d514a1e580b55187469f0b814fe0f6af3af69f5799f1cd27e3d",
+      "sdk_tag": "v8.2.0",
+      "api": "0.2",
+      "license": "PolyForm-Shield-1.0.0",
+      "panel_snapshot": true
+    },
+    {
+      "id": "sunrise-sleep",
+      "name": "Sunrise Sleep",
+      "category": "gameplay",
+      "categories": [
+        "gameplay",
+        "management"
+      ],
+      "description": "Configurable sleep percentage with world filtering, AFK exclusion, broadcast messages and night skip",
+      "repo": "https://github.com/darkliro/sunrise-plugins",
+      "version": "0.1.0",
+      "tag": "v0.1.0",
+      "release_url": "https://github.com/darkliro/sunrise-plugins/releases/tag/v0.1.0",
+      "smod_url": "https://github.com/darkliro/sunrise-plugins/releases/download/v0.1.0/sunrise-sleep-v0.1.0.smod",
+      "sha256": "5574dcfc3dcd86a31ad81a0372a58d01ec85773f584e961483f15aabc0612262",
+      "sdk_tag": "v8.2.0",
+      "api": "0.2",
+      "license": "PolyForm-Shield-1.0.0",
+      "panel_snapshot": true
+    },
+    {
+      "id": "sunrise-holograms",
+      "name": "Sunrise Holograms",
+      "category": "decoration",
+      "categories": [
+        "decoration",
+        "management"
+      ],
+      "description": "Persistent multi-line and paginated holograms with placeholder support, world coordinates and /holo",
+      "repo": "https://github.com/darkliro/sunrise-plugins",
+      "version": "0.1.0",
+      "tag": "v0.1.0",
+      "release_url": "https://github.com/darkliro/sunrise-plugins/releases/tag/v0.1.0",
+      "smod_url": "https://github.com/darkliro/sunrise-plugins/releases/download/v0.1.0/sunrise-holograms-v0.1.0.smod",
+      "sha256": "0af3c0fb88050e9d2651b8cdeefae4ac1e3b46afa632baf48867fd86d08195ca",
+      "sdk_tag": "v8.2.0",
+      "api": "0.2",
+      "license": "PolyForm-Shield-1.0.0",
+      "panel_snapshot": true
+    },
+    {
+      "id": "sunrise-npcs",
+      "name": "Sunrise NPCs",
+      "category": "decoration",
+      "categories": [
+        "decoration",
+        "gameplay"
+      ],
+      "description": "Interactive NPCs with skin and pose metadata, dialogue lines, click-to-run commands and /npc",
+      "repo": "https://github.com/darkliro/sunrise-plugins",
+      "version": "0.1.0",
+      "tag": "v0.1.0",
+      "release_url": "https://github.com/darkliro/sunrise-plugins/releases/tag/v0.1.0",
+      "smod_url": "https://github.com/darkliro/sunrise-plugins/releases/download/v0.1.0/sunrise-npcs-v0.1.0.smod",
+      "sha256": "07d4191cf669226ad83a78d705269e729c5e12c472bda441df09ba835bcb7223",
+      "sdk_tag": "v8.2.0",
+      "api": "0.2",
+      "license": "PolyForm-Shield-1.0.0",
+      "panel_snapshot": true
+    },
+    {
+      "id": "sunrise-tickets",
+      "name": "Sunrise Tickets",
+      "category": "management",
+      "categories": [
+        "management",
+        "moderation"
+      ],
+      "description": "In-game support tickets with staff triage priority, status workflow and panel snapshot export",
+      "repo": "https://github.com/darkliro/sunrise-plugins",
+      "version": "0.1.0",
+      "tag": "v0.1.0",
+      "release_url": "https://github.com/darkliro/sunrise-plugins/releases/tag/v0.1.0",
+      "smod_url": "https://github.com/darkliro/sunrise-plugins/releases/download/v0.1.0/sunrise-tickets-v0.1.0.smod",
+      "sha256": "a25b802e30b7578c43f161bd8066c2a490711fc3e3026a2fcf6201bf8dfaca33",
+      "sdk_tag": "v8.2.0",
+      "api": "0.2",
+      "license": "PolyForm-Shield-1.0.0",
+      "panel_snapshot": true
     }
   ]
 }
