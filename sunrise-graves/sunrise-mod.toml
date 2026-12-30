@@ -1,7 +1,7 @@
 id = "sunrise_graves"
 name = "Sunrise Graves"
 version = "0.1.0"
-description = "Secure death graves with expiry timer, owner/unlock key access, item recovery and /grave"
+description = "Secure death graves with expiry and public-unlock timers, holograms, XP storage, safe placement, /grave locate and admin restore/tp."
 license = "PolyForm-Shield-1.0.0"
 api = "0.2"
 side = "server"

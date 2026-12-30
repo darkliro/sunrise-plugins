@@ -1,11 +1,11 @@
 name = "Sunrise Sleep"
-summary = "Configurable night-skip percentage with world filtering, AFK exclusion, broadcast messages and /sleep."
+summary = "Configurable sleep percentage with per-world overrides, smooth night acceleration, weather skip, creative/spectator exclusion and progress feedback."
 description = """
 Configurable night-skip percentage with world filtering, AFK exclusion, broadcast messages and /sleep.
 
 ## Features
 
-- Configurable sleeping percentage from 1 to 100 percent\n- Allowed-world filtering with wildcard support\n- AFK players excluded from sleep counts when enabled\n- Once-per-night skip guard with broadcast message templating\n- /sleep sleep, wake, afk and status commands plus admin panel snapshot JSON
+- Configurable sleeping percentage with per-world overrides\n- Smooth per-tick night acceleration and storm/thunder clearing\n- Creative/spectator exclusion and AFK exclusion\n- Insomnia reset and phantom spawn guard\n- Actionbar or bossbar sleep progress feedback\n- /sleep sleep, wake, afk, status, percent and reload plus panel snapshot JSON
 
 ## Requirements
 

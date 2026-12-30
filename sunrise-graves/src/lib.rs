@@ -14,13 +14,15 @@ use sunrise_plugin_sdk::error::SdkResult;
 use sunrise_plugin_sdk::event::EventPriority;
 use sunrise_plugin_sdk::events::block::{BlockBreakEvent, BlockPlaceEvent};
 use sunrise_plugin_sdk::events::player::PlayerDeathEvent;
+use sunrise_plugin_sdk::folia::FoliaTaskId;
+use sunrise_plugin_sdk::hologram::{HologramOwner, TextDisplayHandle};
 use sunrise_plugin_sdk::identity::{PlayerId, WorldId};
 use sunrise_plugin_sdk::inventory::Inventory;
 use sunrise_plugin_sdk::item::{ItemStack, MaterialId};
 use sunrise_plugin_sdk::plugin::{ApiVersion, CommandResult, PluginMeta};
 use sunrise_plugin_sdk::prelude::{Plugin, PluginContext, ServerContext};
-use sunrise_plugin_sdk::spatial::BlockPos;
-use sunrise_plugin_sdk::world::BlockState;
+use sunrise_plugin_sdk::spatial::{BlockPos, Location};
+use sunrise_plugin_sdk::world::{BlockState, World};
 
 mod storage;
 use crate::storage::{atomic_write, confined_read_path, confined_write_path};
@@ -35,6 +37,8 @@ pub const MAX_TTL_MS: u64 = 7 * 24 * 60 * 60 * 1_000;
 pub const MAX_ITEMS: usize = 64;
 pub const MAX_ITEM_NAME_LEN: usize = 64;
 pub const MAX_QUANTITY: u32 = 100_000;
+pub const DEFAULT_PUBLIC_UNLOCK_MS: u64 = 5 * 60 * 1_000;
+pub const MAX_PUBLIC_UNLOCK_MS: u64 = 24 * 60 * 60 * 1_000;
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct GraveItem {
@@ -77,7 +81,9 @@ pub struct GraveView {
     pub z: i32,
     pub item_count: usize,
     pub total_items: u64,
+    pub xp: u32,
     pub expires_at_ms: u64,
+    pub public_at_ms: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -92,6 +98,7 @@ pub struct RecoveredItems {
     pub owner: PlayerId,
     pub recovered_by: PlayerId,
     pub items: Vec<GraveItem>,
+    pub xp: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -102,6 +109,7 @@ pub enum GraveError {
     UnknownGrave,
     Unauthorized,
     Expired,
+    InvalidPublicUnlock,
 }
 
 impl fmt::Display for GraveError {
@@ -113,6 +121,9 @@ impl fmt::Display for GraveError {
             Self::UnknownGrave => f.write_str("grave was not found"),
             Self::Unauthorized => f.write_str("owner or valid unlock key required"),
             Self::Expired => f.write_str("grave has expired"),
+            Self::InvalidPublicUnlock => {
+                f.write_str("public unlock timeout must be at most 24 hours")
+            }
         }
     }
 }
@@ -123,7 +134,9 @@ struct Grave {
     owner: PlayerId,
     location: GraveLocation,
     items: Vec<GraveItem>,
+    xp: u32,
     expires_at_ms: u64,
+    public_at_ms: u64,
     unlock_key: String,
 }
 
@@ -138,7 +151,9 @@ impl Grave {
             z: self.location.z,
             item_count: self.items.len(),
             total_items: self.items.iter().map(|item| u64::from(item.quantity)).sum(),
+            xp: self.xp,
             expires_at_ms: self.expires_at_ms,
+            public_at_ms: self.public_at_ms,
         }
     }
 
@@ -151,6 +166,7 @@ struct GraveState {
     graves: BTreeMap<u64, Grave>,
     next_id: u64,
     ttl_ms: u64,
+    public_unlock_ms: u64,
     seed: u64,
     total_created: u64,
     total_recovered: u64,
@@ -164,7 +180,11 @@ struct StoredGrave {
     owner: PlayerId,
     location: GraveLocation,
     items: Vec<GraveItem>,
+    #[serde(default)]
+    xp: u32,
     expires_at_ms: u64,
+    #[serde(default)]
+    public_at_ms: u64,
     unlock_key: String,
 }
 
@@ -178,6 +198,8 @@ struct StoredState {
     next_id: u64,
     #[serde(default)]
     ttl_ms: u64,
+    #[serde(default)]
+    public_unlock_ms: u64,
     #[serde(default)]
     seed: u64,
     #[serde(default)]
@@ -233,6 +255,7 @@ fn normalize_items(items: Vec<GraveItem>) -> Result<Vec<GraveItem>, GraveError> 
 
 pub struct GraveService {
     state: Mutex<GraveState>,
+    holograms: Mutex<BTreeMap<u64, TextDisplayHandle>>,
     data_dir: Mutex<Option<PathBuf>>,
     write_lock: Arc<Mutex<()>>,
     last_written_revision: Arc<Mutex<u64>>,
@@ -251,12 +274,14 @@ impl GraveService {
                 graves: BTreeMap::new(),
                 next_id: 1,
                 ttl_ms: ttl_ms.clamp(1, MAX_TTL_MS),
+                public_unlock_ms: DEFAULT_PUBLIC_UNLOCK_MS,
                 seed,
                 total_created: 0,
                 total_recovered: 0,
                 total_expired: 0,
                 revision: 0,
             }),
+            holograms: Mutex::new(BTreeMap::new()),
             data_dir: Mutex::new(None),
             write_lock: Arc::new(Mutex::new(())),
             last_written_revision: Arc::new(Mutex::new(0)),
@@ -288,12 +313,15 @@ impl GraveService {
                     owner: grave.owner,
                     location: grave.location.clone(),
                     items: grave.items.clone(),
+                    xp: grave.xp,
                     expires_at_ms: grave.expires_at_ms,
+                    public_at_ms: grave.public_at_ms,
                     unlock_key: grave.unlock_key.clone(),
                 })
                 .collect(),
             next_id: state.next_id,
             ttl_ms: state.ttl_ms,
+            public_unlock_ms: state.public_unlock_ms,
             seed: state.seed,
             total_created: state.total_created,
             total_recovered: state.total_recovered,
@@ -330,7 +358,9 @@ impl GraveService {
                         owner: grave.owner,
                         location: grave.location,
                         items: grave.items,
+                        xp: grave.xp,
                         expires_at_ms: grave.expires_at_ms,
+                        public_at_ms: grave.public_at_ms,
                         unlock_key: grave.unlock_key,
                     },
                 )
@@ -347,6 +377,9 @@ impl GraveService {
         );
         if stored.ttl_ms > 0 {
             state.ttl_ms = stored.ttl_ms.clamp(1, MAX_TTL_MS);
+        }
+        if stored.public_unlock_ms > 0 {
+            state.public_unlock_ms = stored.public_unlock_ms.clamp(1, MAX_PUBLIC_UNLOCK_MS);
         }
         if stored.seed != 0 {
             state.seed = stored.seed;
@@ -417,11 +450,39 @@ impl GraveService {
         self.lock().ttl_ms
     }
 
+    pub fn set_public_unlock_ms(&self, public_unlock_ms: u64) -> Result<(), GraveError> {
+        if public_unlock_ms > MAX_PUBLIC_UNLOCK_MS {
+            return Err(GraveError::InvalidPublicUnlock);
+        }
+        let mut state = self.lock();
+        state.public_unlock_ms = public_unlock_ms;
+        state.revision = state.revision.saturating_add(1);
+        drop(state);
+        self.persist_state_async();
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn public_unlock_ms(&self) -> u64 {
+        self.lock().public_unlock_ms
+    }
+
     pub fn create_grave(
         &self,
         owner: PlayerId,
         location: GraveLocation,
         items: Vec<GraveItem>,
+        now_ms: u64,
+    ) -> Result<CreatedGrave, GraveError> {
+        self.create_grave_with_xp(owner, location, items, 0, now_ms)
+    }
+
+    pub fn create_grave_with_xp(
+        &self,
+        owner: PlayerId,
+        location: GraveLocation,
+        items: Vec<GraveItem>,
+        xp: u32,
         now_ms: u64,
     ) -> Result<CreatedGrave, GraveError> {
         if !location.is_valid() {
@@ -432,6 +493,11 @@ impl GraveService {
         let id = state.next_id;
         state.next_id = state.next_id.saturating_add(1);
         let expires_at_ms = now_ms.saturating_add(state.ttl_ms);
+        let public_at_ms = if state.public_unlock_ms == 0 {
+            u64::MAX
+        } else {
+            now_ms.saturating_add(state.public_unlock_ms)
+        };
         let key_material = splitmix64(&mut state.seed) ^ (id << 17) ^ (owner.0 as u64);
         let unlock_key = format!("G-{key_material:016x}");
         let location = GraveLocation {
@@ -444,7 +510,9 @@ impl GraveService {
             owner,
             location,
             items,
+            xp,
             expires_at_ms,
+            public_at_ms,
             unlock_key: unlock_key.clone(),
         };
         let view = grave.view(id);
@@ -531,8 +599,9 @@ impl GraveService {
         let Some(grave) = state.graves.get(&id) else {
             return Err(GraveError::UnknownGrave);
         };
-        let authorized =
-            grave.owner == actor || key.is_some_and(|candidate| grave.matches_key(candidate));
+        let authorized = grave.owner == actor
+            || key.is_some_and(|candidate| grave.matches_key(candidate))
+            || (grave.public_at_ms != u64::MAX && now_ms >= grave.public_at_ms);
         if !authorized {
             return Err(GraveError::Unauthorized);
         }
@@ -580,6 +649,7 @@ impl GraveService {
             owner: grave.owner,
             recovered_by: actor,
             items: grave.items,
+            xp: grave.xp,
         })
     }
 
@@ -600,6 +670,95 @@ impl GraveService {
             .collect()
     }
 
+    pub fn set_handle(&self, id: u64, handle: TextDisplayHandle) {
+        self.holograms
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(id, handle);
+    }
+
+    pub fn take_handle(&self, id: u64) -> Option<TextDisplayHandle> {
+        self.holograms
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&id)
+    }
+
+    pub fn handles(&self) -> Vec<(u64, TextDisplayHandle)> {
+        self.holograms
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .map(|(id, handle)| (*id, *handle))
+            .collect()
+    }
+
+    pub fn take_all_handles(&self) -> Vec<(u64, TextDisplayHandle)> {
+        let mut guard = self
+            .holograms
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        std::mem::take(&mut *guard).into_iter().collect()
+    }
+
+    pub fn admin_take(&self, id: u64, now_ms: u64) -> Option<(GraveView, Vec<GraveItem>, u32)> {
+        let mut state = self.lock();
+        let view = state.graves.get(&id).map(|grave| grave.view(id))?;
+        if view.expires_at_ms <= now_ms {
+            state.graves.remove(&id);
+            state.total_expired = state.total_expired.saturating_add(1);
+            state.revision = state.revision.saturating_add(1);
+            drop(state);
+            self.persist_state_async();
+            return None;
+        }
+        let grave = state.graves.remove(&id)?;
+        state.total_recovered = state.total_recovered.saturating_add(1);
+        state.revision = state.revision.saturating_add(1);
+        drop(state);
+        self.persist_state_async();
+        Some((view, grave.items, grave.xp))
+    }
+
+    #[must_use]
+    pub fn nearest_grave(
+        &self,
+        owner: PlayerId,
+        world: &str,
+        x: i32,
+        z: i32,
+        now_ms: u64,
+    ) -> Option<(GraveView, i64)> {
+        self.active_graves(Some(owner), now_ms)
+            .into_iter()
+            .filter(|grave| grave.world.eq_ignore_ascii_case(world))
+            .map(|grave| {
+                let dx = i64::from(grave.x) - i64::from(x);
+                let dz = i64::from(grave.z) - i64::from(z);
+                let distance = dx.saturating_mul(dx).saturating_add(dz.saturating_mul(dz));
+                (grave, distance)
+            })
+            .min_by_key(|(_, distance)| *distance)
+    }
+
+    #[must_use]
+    pub fn grave_view(&self, id: u64, now_ms: u64) -> Option<GraveView> {
+        let mut state = self.lock();
+        let expired = state
+            .graves
+            .get(&id)
+            .is_some_and(|grave| grave.expires_at_ms <= now_ms);
+        if expired {
+            state.graves.remove(&id);
+            state.total_expired = state.total_expired.saturating_add(1);
+            state.revision = state.revision.saturating_add(1);
+            drop(state);
+            self.persist_state_async();
+            return None;
+        }
+        state.graves.get(&id).map(|grave| grave.view(id))
+    }
+
     #[must_use]
     pub fn panel_snapshot(&self) -> GravePanelSnapshot {
         let state = self.lock();
@@ -609,14 +768,17 @@ impl GraveService {
             .flat_map(|grave| grave.items.iter())
             .map(|item| u64::from(item.quantity))
             .sum();
+        let stored_xp: u64 = state.graves.values().map(|grave| u64::from(grave.xp)).sum();
         GravePanelSnapshot {
             plugin: PLUGIN_NAME.to_owned(),
             active_graves: state.graves.len(),
             stored_items: total_items,
+            stored_xp,
             total_created: state.total_created,
             total_recovered: state.total_recovered,
             total_expired: state.total_expired,
             ttl_ms: state.ttl_ms,
+            public_unlock_ms: state.public_unlock_ms,
             revision: state.revision,
         }
     }
@@ -657,10 +819,12 @@ pub struct GravePanelSnapshot {
     pub plugin: String,
     pub active_graves: usize,
     pub stored_items: u64,
+    pub stored_xp: u64,
     pub total_created: u64,
     pub total_recovered: u64,
     pub total_expired: u64,
     pub ttl_ms: u64,
+    pub public_unlock_ms: u64,
     pub revision: u64,
 }
 
@@ -671,6 +835,7 @@ pub fn plugin_meta() -> PluginMeta {
 pub struct SunriseGravesPlugin {
     meta: PluginMeta,
     service: Arc<GraveService>,
+    task: Mutex<Option<FoliaTaskId>>,
 }
 
 impl SunriseGravesPlugin {
@@ -684,6 +849,7 @@ impl SunriseGravesPlugin {
         Self {
             meta: plugin_meta(),
             service,
+            task: Mutex::new(None),
         }
     }
 
@@ -804,8 +970,189 @@ fn clear_marker(server: &mut dyn ServerContext, world: &str, x: i32, y: i32, z: 
     }
 }
 
+fn format_remaining(until_ms: u64, now_ms: u64) -> String {
+    if until_ms == u64::MAX {
+        return "disabled".to_owned();
+    }
+    let remaining = until_ms.saturating_sub(now_ms) / 1_000;
+    if remaining >= 3_600 {
+        format!("{}h {}m", remaining / 3_600, (remaining % 3_600) / 60)
+    } else if remaining >= 60 {
+        format!("{}m {}s", remaining / 60, remaining % 60)
+    } else {
+        format!("{remaining}s")
+    }
+}
+
+fn grave_hologram_lines(view: &GraveView, now_ms: u64) -> Vec<Component> {
+    vec![
+        Component::text(format!(
+            "#{} {} items ({} xp)",
+            view.id, view.total_items, view.xp
+        )),
+        Component::text(format!(
+            "Expires in {}",
+            format_remaining(view.expires_at_ms, now_ms)
+        )),
+        Component::text(format!(
+            "Public loot in {}",
+            format_remaining(view.public_at_ms, now_ms)
+        )),
+    ]
+}
+
+fn spawn_grave_hologram(
+    server: &mut dyn ServerContext,
+    owner: &HologramOwner,
+    service: &GraveService,
+    view: &GraveView,
+    now_ms: u64,
+) {
+    let Ok(world_id) = WorldId::new(view.world.clone()) else {
+        return;
+    };
+    let Some(host) = server.hologram_host() else {
+        return;
+    };
+    let location = Location::at(
+        world_id.clone(),
+        f64::from(view.x) + 0.5,
+        f64::from(view.y) + 1.5,
+        f64::from(view.z) + 0.5,
+    );
+    let lines = grave_hologram_lines(view, now_ms);
+    if let Ok(handle) = host.spawn_text_display(owner, &world_id, &location, &lines) {
+        service.set_handle(view.id, handle);
+    }
+}
+
+fn remove_grave_hologram(
+    server: &mut dyn ServerContext,
+    owner: &HologramOwner,
+    service: &GraveService,
+    id: u64,
+) {
+    let Some(handle) = service.take_handle(id) else {
+        return;
+    };
+    if let Some(host) = server.hologram_host() {
+        let _ = host.remove_text_display(owner, handle);
+    }
+}
+
+fn refresh_holograms(
+    server: &mut dyn ServerContext,
+    owner: &HologramOwner,
+    service: &GraveService,
+    now_ms: u64,
+) {
+    let Some(host) = server.hologram_host() else {
+        return;
+    };
+    for (id, handle) in service.handles() {
+        match service.grave_view(id, now_ms) {
+            Some(view) => {
+                let lines = grave_hologram_lines(&view, now_ms);
+                let _ = host.update_text_display(owner, handle, &lines);
+            }
+            None => {
+                let _ = host.remove_text_display(owner, handle);
+                service.take_handle(id);
+            }
+        }
+    }
+}
+
+fn restore_xp(server: &mut dyn ServerContext, player: PlayerId, xp: u32) {
+    if xp == 0 {
+        return;
+    }
+    server.with_player(player, &mut |target| {
+        target.set_total_experience(target.total_experience().saturating_add(xp));
+    });
+}
+
+fn unsafe_block(key: &str) -> bool {
+    key.contains("lava")
+        || key.contains("fire")
+        || key.contains("water")
+        || key.contains("magma")
+        || key.contains("cactus")
+        || key.contains("powder_snow")
+        || key == "void_air"
+}
+
+fn safe_grave_position(world_view: &dyn World, origin: BlockPos) -> Option<BlockPos> {
+    let is_safe = |candidate: BlockPos| -> bool {
+        let feet = world_view.get_block(candidate);
+        let feet_key = feet.material.key().key().to_owned();
+        if unsafe_block(&feet_key)
+            || (feet_key != "air" && feet_key != "cave_air" && feet_key != "short_grass")
+        {
+            return false;
+        }
+        let head = world_view.get_block(candidate.offset(0, 1, 0));
+        let head_key = head.material.key().key().to_owned();
+        if head_key != "air" && head_key != "cave_air" {
+            return false;
+        }
+        let below = world_view.get_block(candidate.offset(0, -1, 0));
+        let below_key = below.material.key().key().to_owned();
+        below_key != "air"
+            && below_key != "cave_air"
+            && below_key != "void_air"
+            && !unsafe_block(&below_key)
+    };
+    if origin.y > -64 && origin.y < 320 && is_safe(origin) {
+        return Some(origin);
+    }
+    for radius in 0..=4i32 {
+        for dx in -radius..=radius {
+            for dz in -radius..=radius {
+                if dx.abs() != radius && dz.abs() != radius {
+                    continue;
+                }
+                let x = origin.x.saturating_add(dx);
+                let z = origin.z.saturating_add(dz);
+                let top = world_view.highest_block_y(x, z);
+                let candidates = [
+                    origin.y,
+                    top.saturating_add(1),
+                    origin.y.saturating_add(1),
+                    origin.y.saturating_sub(1),
+                    origin.y.saturating_add(2),
+                ];
+                for y in candidates {
+                    if y <= -64 || y >= 319 {
+                        continue;
+                    }
+                    let pos = BlockPos::new(x, y, z);
+                    if is_safe(pos) {
+                        return Some(pos);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn direction_label(dx: i64, dz: i64) -> &'static str {
+    let angle = (dz as f64).atan2(dx as f64).to_degrees();
+    if (-45.0..45.0).contains(&angle) {
+        "east"
+    } else if (45.0..135.0).contains(&angle) {
+        "south"
+    } else if (-135.0..-45.0).contains(&angle) {
+        "north"
+    } else {
+        "west"
+    }
+}
+
 fn handle_grave_command(
     service: &GraveService,
+    owner: &HologramOwner,
     ctx: &CommandContext<'_>,
     server: &mut dyn ServerContext,
     sink: &mut dyn sunrise_plugin_sdk::actor::MessageSink,
@@ -847,6 +1194,60 @@ fn handle_grave_command(
                     })
                     .collect();
                 format!("{GRAVES_PREFIX} {}", lines.join(" | "))
+            };
+            sink.send_message(&message);
+            CommandResult::Ok(Some(message))
+        }
+        Some("locate") => {
+            let now = now_ms();
+            let located = if let Some(id) = ctx.args.get(1).and_then(|raw| raw.parse::<u64>().ok())
+            {
+                service
+                    .grave_view(id, now)
+                    .filter(|view| view.owner == player)
+                    .map(|view| (view, 0i64))
+            } else {
+                let mut pos: (BlockPos, String) = (BlockPos::new(0, 64, 0), "world".to_owned());
+                server.with_player(player, &mut |target| {
+                    let location = target.location();
+                    pos = (location.block_pos(), location.world.as_str().to_owned());
+                });
+                service.nearest_grave(player, &pos.1, pos.0.x, pos.0.z, now)
+            };
+            let message = match located {
+                Some((view, cached_distance)) => {
+                    let mut px = 0i32;
+                    let mut pz = 0i32;
+                    let mut same_world = true;
+                    server.with_player(player, &mut |target| {
+                        let location = target.location();
+                        px = location.block_pos().x;
+                        pz = location.block_pos().z;
+                        same_world = location.world.as_str().eq_ignore_ascii_case(&view.world);
+                    });
+                    let dx = i64::from(view.x) - i64::from(px);
+                    let dz = i64::from(view.z) - i64::from(pz);
+                    let sq = cached_distance.max(dx.saturating_mul(dx) + dz.saturating_mul(dz));
+                    let distance = (sq as f64).sqrt().round() as i64;
+                    if same_world {
+                        format!(
+                            "{GRAVES_PREFIX} Grave #{} is at {} ({},{},{}) ~{} blocks {}.",
+                            view.id,
+                            view.world,
+                            view.x,
+                            view.y,
+                            view.z,
+                            distance,
+                            direction_label(dx, dz)
+                        )
+                    } else {
+                        format!(
+                            "{GRAVES_PREFIX} Grave #{} is at {} ({},{},{}) in another world.",
+                            view.id, view.world, view.x, view.y, view.z
+                        )
+                    }
+                }
+                None => format!("{GRAVES_PREFIX} No active grave found."),
             };
             sink.send_message(&message);
             CommandResult::Ok(Some(message))
@@ -894,20 +1295,24 @@ fn handle_grave_command(
             match service.recover(player, id, key, now) {
                 Ok(recovered) => {
                     if !deliver_items(server, player, &recovered.items) {
-                        let _ = service.create_grave(
+                        let _ = service.create_grave_with_xp(
                             recovered.owner,
                             GraveLocation::new(&view.world, view.x, view.y, view.z),
                             recovered.items,
+                            recovered.xp,
                             now,
                         );
                         return reply(sink, Err(GraveError::InvalidItems));
                     }
+                    restore_xp(server, player, recovered.xp);
                     clear_marker(server, &view.world, view.x, view.y, view.z);
+                    remove_grave_hologram(server, owner, service, recovered.grave_id);
                     reply(
                         sink,
                         Ok(format!(
-                            "{GRAVES_PREFIX} Recovered {} stacks from grave #{}.",
+                            "{GRAVES_PREFIX} Recovered {} stacks and {} xp from grave #{}.",
                             recovered.items.len(),
+                            recovered.xp,
                             recovered.grave_id
                         )),
                     )
@@ -925,19 +1330,118 @@ fn handle_grave_command(
 
 fn handle_grave_admin_command(
     service: &GraveService,
+    owner: &HologramOwner,
     ctx: &CommandContext<'_>,
     server: &mut dyn ServerContext,
     sink: &mut dyn sunrise_plugin_sdk::actor::MessageSink,
 ) -> CommandResult {
+    let now = now_ms();
     match ctx.args.first().map(String::as_str) {
         Some("purge") => {
-            let expired = service.purge_expired_details(now_ms());
+            let expired = service.purge_expired_details(now);
             for grave in &expired {
                 clear_marker(server, &grave.world, grave.x, grave.y, grave.z);
+                remove_grave_hologram(server, owner, service, grave.id);
             }
             let message = format!("{GRAVES_PREFIX} Purged {} expired graves.", expired.len());
             sink.send_message(&message);
             CommandResult::Ok(Some(message))
+        }
+        Some("restore") => {
+            let Some(id) = ctx.args.get(1).and_then(|raw| raw.parse::<u64>().ok()) else {
+                return CommandResult::Usage("/graveadmin restore <id> [player]".to_owned());
+            };
+            let Some((view, items, xp)) = service.admin_take(id, now) else {
+                let message = format!("{GRAVES_PREFIX} {}", GraveError::UnknownGrave);
+                sink.send_message(&message);
+                return CommandResult::Error(message);
+            };
+            let target = match ctx.args.get(2) {
+                Some(raw) => server
+                    .player_by_name(raw)
+                    .or_else(|| raw.parse::<u128>().ok().map(PlayerId::new)),
+                None => Some(view.owner),
+            };
+            let Some(target) = target else {
+                let _ = service.create_grave_with_xp(
+                    view.owner,
+                    GraveLocation::new(&view.world, view.x, view.y, view.z),
+                    items,
+                    xp,
+                    now,
+                );
+                let message = format!("{GRAVES_PREFIX} Unknown player.");
+                sink.send_message(&message);
+                return CommandResult::Error(message);
+            };
+            if !deliver_items(server, target, &items) {
+                let _ = service.create_grave_with_xp(
+                    view.owner,
+                    GraveLocation::new(&view.world, view.x, view.y, view.z),
+                    items,
+                    xp,
+                    now,
+                );
+                let message = format!("{GRAVES_PREFIX} Target inventory is full.");
+                sink.send_message(&message);
+                return CommandResult::Error(message);
+            }
+            restore_xp(server, target, xp);
+            clear_marker(server, &view.world, view.x, view.y, view.z);
+            remove_grave_hologram(server, owner, service, id);
+            let message = format!(
+                "{GRAVES_PREFIX} Restored {} stacks and {} xp from grave #{} to {}.",
+                items.len(),
+                xp,
+                id,
+                target.0
+            );
+            sink.send_message(&message);
+            CommandResult::Ok(Some(message))
+        }
+        Some("tp") => {
+            let Some(player) = ctx.actor.player_id() else {
+                let message = format!("{GRAVES_PREFIX} Player-only command.");
+                sink.send_message(&message);
+                return CommandResult::Error(message);
+            };
+            let Some(id) = ctx.args.get(1).and_then(|raw| raw.parse::<u64>().ok()) else {
+                return CommandResult::Usage("/graveadmin tp <id>".to_owned());
+            };
+            let Some(view) = service.grave_view(id, now) else {
+                let message = format!("{GRAVES_PREFIX} {}", GraveError::UnknownGrave);
+                sink.send_message(&message);
+                return CommandResult::Error(message);
+            };
+            let Ok(world_id) = WorldId::new(view.world.clone()) else {
+                let message = format!("{GRAVES_PREFIX} Target world is not loaded.");
+                sink.send_message(&message);
+                return CommandResult::Error(message);
+            };
+            let dest = Location::at(
+                world_id,
+                f64::from(view.x) + 0.5,
+                f64::from(view.y) + 1.0,
+                f64::from(view.z) + 0.5,
+            );
+            let mut teleported = false;
+            server.with_player(player, &mut |target| {
+                teleported = target.teleport(dest.clone()).is_ok();
+            });
+            let message = if teleported {
+                format!(
+                    "{GRAVES_PREFIX} Teleported to grave #{} at {} ({},{},{}).",
+                    view.id, view.world, view.x, view.y, view.z
+                )
+            } else {
+                format!("{GRAVES_PREFIX} Teleport failed.")
+            };
+            sink.send_message(&message);
+            if teleported {
+                CommandResult::Ok(Some(message))
+            } else {
+                CommandResult::Error(message)
+            }
         }
         Some("reload") => match service.load_state() {
             Ok(loaded) => {
@@ -954,12 +1458,13 @@ fn handle_grave_admin_command(
         Some("status") | None => {
             let snapshot = service.panel_snapshot();
             let message = format!(
-                "{GRAVES_PREFIX} active={} created={} recovered={} expired={} ttl={}ms",
+                "{GRAVES_PREFIX} active={} created={} recovered={} expired={} ttl={}ms public={}ms",
                 snapshot.active_graves,
                 snapshot.total_created,
                 snapshot.total_recovered,
                 snapshot.total_expired,
-                snapshot.ttl_ms
+                snapshot.ttl_ms,
+                snapshot.public_unlock_ms
             );
             sink.send_message(&message);
             CommandResult::Ok(Some(message))
@@ -972,13 +1477,14 @@ fn handle_grave_admin_command(
     }
 }
 
-fn register_events(ctx: &mut PluginContext<'_>, service: Arc<GraveService>) {
+fn register_events(ctx: &mut PluginContext<'_>, service: Arc<GraveService>, owner: HologramOwner) {
     let death_service = Arc::clone(&service);
+    let death_owner = owner.clone();
     ctx.subscribe::<PlayerDeathEvent>(EventPriority::Normal, move |event, server| {
         if event.cancelled {
             return;
         }
-        let mut location: Option<sunrise_plugin_sdk::spatial::Location> = None;
+        let mut location: Option<Location> = None;
         let mut inventory_items: Vec<GraveItem> = Vec::new();
         server.with_player(event.player, &mut |target| {
             location = Some(target.location());
@@ -1025,22 +1531,34 @@ fn register_events(ctx: &mut PluginContext<'_>, service: Arc<GraveService>) {
         let Some(location) = location else {
             return;
         };
-        let grave_location = GraveLocation::new(
-            location.world.as_str(),
-            location.block_pos().x,
-            location.block_pos().y,
-            location.block_pos().z,
-        );
-        match death_service.create_grave(event.player, grave_location, items, now_ms()) {
+        let origin = location.block_pos();
+        let mut candidate = None;
+        server.with_world(&location.world, &mut |world_view| {
+            candidate = safe_grave_position(world_view, origin);
+        });
+        let safe_pos = candidate.unwrap_or(origin);
+        let grave_location =
+            GraveLocation::new(location.world.as_str(), safe_pos.x, safe_pos.y, safe_pos.z);
+        let xp = event.dropped_exp;
+        match death_service.create_grave_with_xp(event.player, grave_location, items, xp, now_ms())
+        {
             Ok(created) => {
                 event.drops.clear();
                 event.keep_inventory = true;
+                event.dropped_exp = 0;
                 set_marker(
                     server,
                     &location.world,
                     created.view.x,
                     created.view.y,
                     created.view.z,
+                );
+                spawn_grave_hologram(
+                    server,
+                    &death_owner,
+                    &death_service,
+                    &created.view,
+                    now_ms(),
                 );
             }
             Err(err) => {
@@ -1051,18 +1569,19 @@ fn register_events(ctx: &mut PluginContext<'_>, service: Arc<GraveService>) {
         }
     });
     let break_service = Arc::clone(&service);
+    let break_owner = owner.clone();
     ctx.subscribe::<BlockBreakEvent>(EventPriority::Normal, move |event, server| {
         if event.cancelled {
             return;
         }
         let world = event.world.as_str().to_owned();
-        let Some((id, owner)) =
+        let Some((id, grave_owner)) =
             break_service.grave_at(&world, event.pos.x, event.pos.y, event.pos.z)
         else {
             return;
         };
         event.cancelled = true;
-        if event.player != owner {
+        if event.player != grave_owner {
             return;
         }
         let now = now_ms();
@@ -1079,7 +1598,9 @@ fn register_events(ctx: &mut PluginContext<'_>, service: Arc<GraveService>) {
         if let Ok(recovered) = break_service.recover(event.player, id, None, now)
             && deliver_items(server, event.player, &recovered.items)
         {
+            restore_xp(server, event.player, recovered.xp);
             clear_marker(server, &world, event.pos.x, event.pos.y, event.pos.z);
+            remove_grave_hologram(server, &break_owner, &break_service, id);
         }
     });
     let place_service = Arc::clone(&service);
@@ -1109,12 +1630,15 @@ impl Plugin for SunriseGravesPlugin {
                 .warn(PLUGIN_NAME, &format!("failed to load state: {err}"));
         }
         let _ = self.service.purge_expired(now_ms());
+        let holo_owner = ctx.hologram_owner();
         let command_service = Arc::clone(&self.service);
+        let command_owner = holo_owner.clone();
         ctx.register_command(
             CommandSpec::new("grave")
-                .description("Inspect and recover your death graves")
-                .usage("/grave <list|info|recover>")
+                .description("Inspect, locate and recover your death graves")
+                .usage("/grave <list|locate|info|recover>")
                 .subcommand(CommandSpec::new("list"))
+                .subcommand(CommandSpec::new("locate").arg(ArgSpec::optional("id")))
                 .subcommand(
                     CommandSpec::new("info")
                         .arg(ArgSpec::required("id"))
@@ -1126,29 +1650,72 @@ impl Plugin for SunriseGravesPlugin {
                         .arg(ArgSpec::optional("key")),
                 ),
             Box::new(move |command_ctx, server, sink| {
-                handle_grave_command(&command_service, command_ctx, server, sink)
+                handle_grave_command(&command_service, &command_owner, command_ctx, server, sink)
             }),
         )?;
         let admin_service = Arc::clone(&self.service);
+        let admin_owner = holo_owner.clone();
         ctx.register_command(
             CommandSpec::new("graveadmin")
                 .permission(ADMIN_PERMISSION)
-                .description("Purge expired graves and inspect status")
-                .usage("/graveadmin <purge|reload|status>")
+                .description("Purge, restore, teleport, reload graves and inspect status")
+                .usage("/graveadmin <purge|restore|tp|reload|status>")
                 .subcommand(CommandSpec::new("purge"))
+                .subcommand(
+                    CommandSpec::new("restore")
+                        .arg(ArgSpec::required("id"))
+                        .arg(ArgSpec::optional("player")),
+                )
+                .subcommand(CommandSpec::new("tp").arg(ArgSpec::required("id")))
                 .subcommand(CommandSpec::new("reload"))
                 .subcommand(CommandSpec::new("status")),
             Box::new(move |command_ctx, server, sink| {
-                handle_grave_admin_command(&admin_service, command_ctx, server, sink)
+                handle_grave_admin_command(&admin_service, &admin_owner, command_ctx, server, sink)
             }),
         )?;
-        register_events(ctx, Arc::clone(&self.service));
+        register_events(ctx, Arc::clone(&self.service), holo_owner.clone());
+        let folia_owner = ctx.folia_owner();
+        let tick_service = Arc::clone(&self.service);
+        let task_owner = holo_owner;
+        let task_id = ctx.server().global_scheduler_mut().run_at_fixed_rate(
+            &folia_owner,
+            20,
+            20,
+            Box::new(move |server, _handle| {
+                let now = now_ms();
+                let expired = tick_service.purge_expired_details(now);
+                for grave in &expired {
+                    clear_marker(server, &grave.world, grave.x, grave.y, grave.z);
+                    remove_grave_hologram(server, &task_owner, &tick_service, grave.id);
+                }
+                refresh_holograms(server, &task_owner, &tick_service, now);
+            }),
+        )?;
+        *self.task.lock().unwrap_or_else(PoisonError::into_inner) = Some(task_id);
         ctx.register_service(Arc::clone(&self.service))?;
         ctx.logger().info(PLUGIN_NAME, "enabled");
         Ok(())
     }
 
     fn on_disable(&mut self, ctx: &mut PluginContext<'_>) -> SdkResult<()> {
+        let task = self
+            .task
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(id) = task {
+            let owner = ctx.folia_owner();
+            let _ = ctx.server().global_scheduler_mut().cancel(&owner, id);
+        }
+        let holo_owner = ctx.hologram_owner();
+        let handles = self.service.take_all_handles();
+        if !handles.is_empty()
+            && let Some(host) = ctx.server().hologram_host()
+        {
+            for (_id, handle) in handles {
+                let _ = host.remove_text_display(&holo_owner, handle);
+            }
+        }
         if let Err(err) = self.service.persist_state() {
             ctx.logger()
                 .warn(PLUGIN_NAME, &format!("failed to persist state: {err}"));
@@ -1396,6 +1963,101 @@ mod tests {
         );
         assert!(manager.enable_plugin(PLUGIN_NAME, &mut host).is_ok());
         assert_eq!(manager.state(PLUGIN_NAME), Some(&PluginState::Enabled));
+        assert!(manager.disable_plugin(PLUGIN_NAME, &mut host).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn xp_public_unlock_and_nearest_locate() {
+        let service = GraveService::with_seed(1_000, 5);
+        ok(service.set_public_unlock_ms(500));
+        assert_eq!(
+            service.set_public_unlock_ms(MAX_PUBLIC_UNLOCK_MS + 1),
+            Err(GraveError::InvalidPublicUnlock)
+        );
+        let owner = PlayerId::new(10);
+        let stranger = PlayerId::new(11);
+        let created = ok(service.create_grave_with_xp(
+            owner,
+            loc("world", 100, 64, 100),
+            vec![item("diamond", 2)],
+            37,
+            1_000,
+        ));
+        assert_eq!(created.view.xp, 37);
+        assert_eq!(created.view.public_at_ms, 1_500);
+        assert_eq!(
+            service.inspect(stranger, created.view.id, None, 1_400),
+            Err(GraveError::Unauthorized)
+        );
+        let public_view = ok(service.inspect(stranger, created.view.id, None, 1_500));
+        assert_eq!(public_view.owner, owner);
+        let nearest = service
+            .nearest_grave(owner, "world", 90, 90, 1_600)
+            .map(|(view, _)| view.id);
+        assert_eq!(nearest, Some(created.view.id));
+        let recovered = ok(service.recover(stranger, created.view.id, None, 1_600));
+        assert_eq!(recovered.xp, 37);
+        assert_eq!(recovered.items, vec![item("diamond", 2)]);
+        assert_eq!(service.panel_snapshot().total_recovered, 1);
+    }
+
+    #[test]
+    fn safe_placement_avoids_lava_and_void() {
+        use sunrise_plugin_sdk::item::MaterialId;
+        use sunrise_plugin_sdk::world::{MockWorld, World};
+        let id = ok(WorldId::new("world"));
+        let mut world = MockWorld::new(id);
+        let stone = BlockState::new(ok(MaterialId::minecraft("stone")));
+        let lava = BlockState::new(ok(MaterialId::minecraft("lava")));
+        ok(world.set_block(BlockPos::new(0, 63, 0), lava.clone()));
+        ok(world.set_block(BlockPos::new(0, 64, 0), lava));
+        ok(world.set_block(BlockPos::new(1, 63, 0), stone));
+        ok(world.set_block(BlockPos::new(1, 64, 0), BlockState::air()));
+        ok(world.set_block(BlockPos::new(1, 65, 0), BlockState::air()));
+        let safe = safe_grave_position(&world, BlockPos::new(0, 64, 0));
+        assert_eq!(safe, Some(BlockPos::new(1, 64, 0)));
+    }
+
+    #[test]
+    fn death_stores_xp_and_hologram_lines() {
+        use sunrise_plugin_sdk::event::dispatch_event;
+        use sunrise_plugin_sdk::player::{MockPlayer, Player as _};
+        use sunrise_plugin_sdk::spatial::Location;
+        let dir = std::env::temp_dir().join(format!("sunrise-graves-xp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        ok(std::fs::create_dir_all(&dir));
+        let world = ok(WorldId::new("world"));
+        let mut host = LiveServerHost::new();
+        host.server_mut().set_data_dir(dir.clone());
+        let player = PlayerId::new(31);
+        let mut mock = MockPlayer::new(player, "Alex", Location::at(world.clone(), 3.5, 64.0, 4.5));
+        ok(mock.inventory_mut().set(
+            0,
+            Some(ok(ItemStack::new(MaterialId::vanilla("diamond"), 2))),
+        ));
+        host.server_mut().add_player(mock);
+        let mut manager = PluginManager::new();
+        let plugin = SunriseGravesPlugin::new();
+        let service = plugin.service();
+        assert!(manager.register(Box::new(plugin)).is_ok());
+        assert!(manager.enable_plugin(PLUGIN_NAME, &mut host).is_ok());
+        let mut event = PlayerDeathEvent {
+            player,
+            drops: Vec::new(),
+            keep_inventory: false,
+            dropped_exp: 37,
+            death_message: None,
+            cancelled: false,
+        };
+        ok(dispatch_event(&mut host, &mut event));
+        assert_eq!(event.dropped_exp, 0);
+        let graves = service.active_graves(Some(player), 1);
+        assert_eq!(graves.len(), 1);
+        assert_eq!(graves[0].xp, 37);
+        let lines = grave_hologram_lines(&graves[0], 1);
+        assert_eq!(lines.len(), 3);
+        assert!(lines[0].to_plain_text().contains("37 xp"));
         assert!(manager.disable_plugin(PLUGIN_NAME, &mut host).is_ok());
         let _ = std::fs::remove_dir_all(&dir);
     }

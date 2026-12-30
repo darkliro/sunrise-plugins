@@ -1,11 +1,11 @@
 name = "Sunrise Graves"
-summary = "Secure death graves with expiry timer, owner or unlock-key access, item recovery and /grave."
+summary = "Secure death graves with expiry and public-unlock timers, holograms, XP storage, safe placement, /grave locate and admin restore/tp."
 description = """
 Secure death graves with expiry timer, owner or unlock-key access, item recovery and /grave.
 
 ## Features
 
-- Graves store item stacks and merge duplicate entries safely\n- Expiry timer with automatic purge and expired tracking\n- Owner access or one-time unlock key for trusted players\n- /grave list, info and recover commands\n- Admin panel snapshot JSON that never exposes unlock keys
+- Graves store item stacks and XP with safe lava/void placement\n- Updating hologram timer above each grave\n- Owner/key access plus public loot unlock after timeout\n- /grave list, locate, info and recover commands\n- /graveadmin purge, restore, tp, reload and status\n- Admin panel snapshot JSON that never exposes unlock keys
 
 ## Requirements
 

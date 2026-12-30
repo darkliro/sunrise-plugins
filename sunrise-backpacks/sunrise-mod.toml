@@ -1,7 +1,7 @@
 id = "sunrise_backpacks"
 name = "Sunrise Backpacks"
 version = "0.1.0"
-description = "Persistent permission-sized backpacks with item stacking, slot limits, persistence and /bp"
+description = "Persistent multi-page backpacks with live sync, blacklist, anti-dupe locks, keep-on-death permission and admin inspect/wipe."
 license = "PolyForm-Shield-1.0.0"
 api = "0.2"
 side = "server"

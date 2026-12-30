@@ -11,14 +11,21 @@ use sunrise_plugin_sdk::admin_panel::{PanelDescriptor, PanelWidget};
 use sunrise_plugin_sdk::command::{ArgSpec, CommandContext, CommandSpec};
 use sunrise_plugin_sdk::component::Component;
 use sunrise_plugin_sdk::config::{ConfigStore, ScopedConfigStore};
+use sunrise_plugin_sdk::environment::WeatherState;
 use sunrise_plugin_sdk::error::SdkResult;
 use sunrise_plugin_sdk::event::EventPriority;
+use sunrise_plugin_sdk::events::entity::CreatureSpawnEvent;
 use sunrise_plugin_sdk::events::player::{
-    InteractAction, PlayerInteractEvent, PlayerJoinEvent, PlayerMoveEvent, PlayerQuitEvent,
+    InteractAction, PlayerGameModeChangeEvent, PlayerInteractEvent, PlayerJoinEvent,
+    PlayerMoveEvent, PlayerQuitEvent,
 };
+use sunrise_plugin_sdk::feedback::{BossBar, BossBarColor, BossBarStyle};
+use sunrise_plugin_sdk::folia::FoliaTaskId;
 use sunrise_plugin_sdk::identity::{PlayerId, WorldId};
+use sunrise_plugin_sdk::pdc::NamespacedKey;
 use sunrise_plugin_sdk::plugin::{ApiVersion, CommandResult, PluginMeta};
 use sunrise_plugin_sdk::prelude::{Plugin, PluginContext, ServerContext};
+use sunrise_plugin_sdk::world_services::GameMode;
 
 mod storage;
 use crate::storage::{atomic_write, confined_read_path, confined_write_path};
@@ -39,6 +46,20 @@ pub struct SleepConfig {
     pub allowed_worlds: Vec<String>,
     pub afk_excluded: bool,
     pub broadcast_message: String,
+    pub per_world: BTreeMap<String, WorldSleepOverride>,
+    pub smooth_night_skip: bool,
+    pub night_step_ticks: i64,
+    pub skip_weather: bool,
+    pub progress_display: String,
+    pub prevent_phantoms: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WorldSleepOverride {
+    pub percentage: Option<u8>,
+    pub afk_excluded: Option<bool>,
+    pub enabled: Option<bool>,
 }
 
 impl Default for SleepConfig {
@@ -50,6 +71,12 @@ impl Default for SleepConfig {
             broadcast_message:
                 "{sleeping}/{eligible} players are sleeping in {world}; skipping the night."
                     .to_owned(),
+            per_world: BTreeMap::new(),
+            smooth_night_skip: true,
+            night_step_ticks: 200,
+            skip_weather: true,
+            progress_display: "actionbar".to_owned(),
+            prevent_phantoms: true,
         }
     }
 }
@@ -70,14 +97,56 @@ impl SleepConfig {
         {
             return Err(SleepError::InvalidMessage);
         }
+        if !matches!(
+            self.progress_display.as_str(),
+            "actionbar" | "bossbar" | "none"
+        ) {
+            return Err(SleepError::InvalidDisplay);
+        }
+        if !(1..=1_000).contains(&self.night_step_ticks) {
+            return Err(SleepError::InvalidNightStep);
+        }
+        for (world, override_cfg) in &self.per_world {
+            if !valid_world(world) {
+                return Err(SleepError::InvalidWorldOverride);
+            }
+            if override_cfg
+                .percentage
+                .is_some_and(|percentage| percentage == 0 || percentage > 100)
+            {
+                return Err(SleepError::InvalidWorldOverride);
+            }
+        }
         Ok(())
     }
 
     #[must_use]
     pub fn world_allowed(&self, world: &str) -> bool {
-        self.allowed_worlds
+        let base = self
+            .allowed_worlds
             .iter()
-            .any(|allowed| allowed == "*" || allowed.eq_ignore_ascii_case(world))
+            .any(|allowed| allowed == "*" || allowed.eq_ignore_ascii_case(world));
+        base && self
+            .per_world
+            .get(world)
+            .and_then(|entry| entry.enabled)
+            .unwrap_or(true)
+    }
+
+    #[must_use]
+    pub fn effective_percentage(&self, world: &str) -> u8 {
+        self.per_world
+            .get(world)
+            .and_then(|entry| entry.percentage)
+            .unwrap_or(self.percentage)
+    }
+
+    #[must_use]
+    pub fn effective_afk_excluded(&self, world: &str) -> bool {
+        self.per_world
+            .get(world)
+            .and_then(|entry| entry.afk_excluded)
+            .unwrap_or(self.afk_excluded)
     }
 }
 
@@ -107,6 +176,9 @@ pub enum SleepError {
     InvalidWorlds,
     InvalidMessage,
     InvalidWorld,
+    InvalidDisplay,
+    InvalidNightStep,
+    InvalidWorldOverride,
 }
 
 impl fmt::Display for SleepError {
@@ -118,6 +190,13 @@ impl fmt::Display for SleepError {
                 f.write_str("broadcast message must be 1-256 single-line characters")
             }
             Self::InvalidWorld => f.write_str("world name must be 1-64 characters"),
+            Self::InvalidDisplay => {
+                f.write_str("progress display must be actionbar, bossbar or none")
+            }
+            Self::InvalidNightStep => f.write_str("night step must be between 1 and 1000 ticks"),
+            Self::InvalidWorldOverride => {
+                f.write_str("per-world sleep overrides need a valid world and 1-100 percentage")
+            }
         }
     }
 }
@@ -135,6 +214,7 @@ pub struct SleepEvaluation {
     pub allowed: bool,
     pub total_players: usize,
     pub eligible_players: usize,
+    pub excluded_players: usize,
     pub sleeping_players: usize,
     pub required_players: usize,
     pub skip_night: bool,
@@ -151,12 +231,15 @@ pub struct SkipEvent {
 struct SleepPlayer {
     sleeping: bool,
     afk: bool,
+    excluded: bool,
 }
 
 struct SleepState {
     config: SleepConfig,
     worlds: BTreeMap<String, BTreeMap<PlayerId, SleepPlayer>>,
     skipped_this_night: BTreeSet<String>,
+    transitions: BTreeSet<String>,
+    rest_resets: BTreeMap<PlayerId, u64>,
     total_skips: u64,
     total_broadcasts: u64,
     revision: u64,
@@ -170,6 +253,8 @@ struct StoredState {
     total_skips: u64,
     #[serde(default)]
     total_broadcasts: u64,
+    #[serde(default)]
+    rest_resets: BTreeMap<PlayerId, u64>,
 }
 
 pub struct SleepService {
@@ -201,6 +286,8 @@ impl SleepService {
                 config,
                 worlds: BTreeMap::new(),
                 skipped_this_night: BTreeSet::new(),
+                transitions: BTreeSet::new(),
+                rest_resets: BTreeMap::new(),
                 total_skips: 0,
                 total_broadcasts: 0,
                 revision: 0,
@@ -230,6 +317,7 @@ impl SleepService {
             version: STATE_VERSION,
             total_skips: state.total_skips,
             total_broadcasts: state.total_broadcasts,
+            rest_resets: state.rest_resets.clone(),
         };
         Some((dir, state.revision, stored))
     }
@@ -254,6 +342,7 @@ impl SleepService {
         let mut state = self.lock();
         state.total_skips = stored.total_skips;
         state.total_broadcasts = stored.total_broadcasts;
+        state.rest_resets = stored.rest_resets;
         state.revision = state.revision.saturating_add(1);
         Ok(true)
     }
@@ -365,12 +454,33 @@ impl SleepService {
         if !valid_world(world) {
             return Err(SleepError::InvalidWorld);
         }
+        self.update_player_state(world, player, sleeping, afk, false)
+    }
+
+    pub fn update_player_state(
+        &self,
+        world: &str,
+        player: PlayerId,
+        sleeping: bool,
+        afk: bool,
+        excluded: bool,
+    ) -> Result<(), SleepError> {
+        if !valid_world(world) {
+            return Err(SleepError::InvalidWorld);
+        }
         let mut state = self.lock();
         state
             .worlds
             .entry(world.trim().to_owned())
             .or_default()
-            .insert(player, SleepPlayer { sleeping, afk });
+            .insert(
+                player,
+                SleepPlayer {
+                    sleeping: sleeping && !excluded,
+                    afk,
+                    excluded,
+                },
+            );
         state.revision = state.revision.saturating_add(1);
         Ok(())
     }
@@ -393,12 +503,17 @@ impl SleepService {
 
     fn evaluate_locked(state: &SleepState, world: &str) -> SleepEvaluation {
         let allowed = state.config.world_allowed(world);
+        let afk_excluded = state.config.effective_afk_excluded(world);
+        let percentage = usize::from(state.config.effective_percentage(world));
         let players = state.worlds.get(world);
         let total_players = players.map_or(0, BTreeMap::len);
+        let excluded_players = players.map_or(0, |map| {
+            map.values().filter(|player| player.excluded).count()
+        });
         let eligible: Vec<&SleepPlayer> = players
             .map(|map| {
                 map.values()
-                    .filter(|player| !(state.config.afk_excluded && player.afk))
+                    .filter(|player| !player.excluded && !(afk_excluded && player.afk))
                     .collect()
             })
             .unwrap_or_default();
@@ -407,15 +522,14 @@ impl SleepService {
         let required_players = if !allowed || eligible_players == 0 {
             0
         } else {
-            (eligible_players * usize::from(state.config.percentage))
-                .div_ceil(100)
-                .max(1)
+            (eligible_players * percentage).div_ceil(100).max(1)
         };
         SleepEvaluation {
             world: world.to_owned(),
             allowed,
             total_players,
             eligible_players,
+            excluded_players,
             sleeping_players,
             required_players,
             skip_night: allowed && required_players > 0 && sleeping_players >= required_players,
@@ -430,6 +544,10 @@ impl SleepService {
 
     /// Returns a broadcast once per night when the configured sleep threshold is met.
     pub fn try_skip(&self, world: &str) -> Option<SkipEvent> {
+        self.try_skip_at(world, 0)
+    }
+
+    pub fn try_skip_at(&self, world: &str, now_ms: u64) -> Option<SkipEvent> {
         let mut state = self.lock();
         let evaluation = Self::evaluate_locked(&state, world);
         if !evaluation.skip_night || state.skipped_this_night.contains(world) {
@@ -439,11 +557,27 @@ impl SleepService {
         if !state.skipped_this_night.insert(world.to_owned()) {
             return None;
         }
+        let smooth = state.config.smooth_night_skip;
+        if smooth {
+            state.transitions.insert(world.to_owned());
+        }
         state.total_skips = state.total_skips.saturating_add(1);
         state.total_broadcasts = state.total_broadcasts.saturating_add(1);
-        if let Some(players) = state.worlds.get_mut(world) {
-            for player in players.values_mut() {
-                player.sleeping = false;
+        let reset_players: Vec<PlayerId> = state
+            .worlds
+            .get_mut(world)
+            .map(|players| {
+                let mut ids = Vec::new();
+                for (player_id, player) in players.iter_mut() {
+                    player.sleeping = false;
+                    ids.push(*player_id);
+                }
+                ids
+            })
+            .unwrap_or_default();
+        if now_ms > 0 {
+            for player_id in reset_players {
+                state.rest_resets.insert(player_id, now_ms);
             }
         }
         state.revision = state.revision.saturating_add(1);
@@ -456,10 +590,54 @@ impl SleepService {
         })
     }
 
+    pub fn last_rest_reset(&self, player: PlayerId) -> Option<u64> {
+        self.lock().rest_resets.get(&player).copied()
+    }
+
+    pub fn queue_night_transition(&self, world: &str) {
+        let mut state = self.lock();
+        if state.transitions.insert(world.to_owned()) {
+            state.revision = state.revision.saturating_add(1);
+        }
+    }
+
+    pub fn cancel_night_transition(&self, world: &str) {
+        let mut state = self.lock();
+        if state.transitions.remove(world) {
+            state.revision = state.revision.saturating_add(1);
+        }
+    }
+
+    #[must_use]
+    pub fn pending_transitions(&self) -> Vec<String> {
+        self.lock().transitions.iter().cloned().collect()
+    }
+
+    /// Advances one smooth night step; returns the next world time and whether the skip finished.
+    pub fn step_night_transition(&self, world: &str, current_time: i64) -> Option<(i64, bool)> {
+        let mut state = self.lock();
+        if !state.transitions.contains(world) {
+            return None;
+        }
+        let step = state.config.night_step_ticks.max(1);
+        let current = current_time.rem_euclid(24_000);
+        let (next, done) = if current < 12000 || current.saturating_add(step) >= 25_000 {
+            (1_000, true)
+        } else {
+            ((current.saturating_add(step)).rem_euclid(24_000), false)
+        };
+        if done {
+            state.transitions.remove(world);
+            state.revision = state.revision.saturating_add(1);
+        }
+        Some((next, done))
+    }
+
     /// Resets the per-night guard and sleeping flags so the next night can skip again.
     pub fn start_night(&self, world: &str) {
         let mut state = self.lock();
         state.skipped_this_night.remove(world);
+        state.transitions.remove(world);
         if let Some(players) = state.worlds.get_mut(world) {
             for player in players.values_mut() {
                 player.sleeping = false;
@@ -543,6 +721,7 @@ pub fn plugin_meta() -> PluginMeta {
 pub struct SunriseSleepPlugin {
     meta: PluginMeta,
     service: Arc<SleepService>,
+    task: Mutex<Option<FoliaTaskId>>,
 }
 
 impl SunriseSleepPlugin {
@@ -556,6 +735,7 @@ impl SunriseSleepPlugin {
         Self {
             meta: plugin_meta(),
             service,
+            task: Mutex::new(None),
         }
     }
 
@@ -597,13 +777,97 @@ fn player_world(server: &mut dyn ServerContext, player: PlayerId) -> Option<Stri
     world
 }
 
-fn skip_world_time(server: &mut dyn ServerContext, world_id: &WorldId) {
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| {
+            u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+        })
+}
+
+fn player_excluded(server: &mut dyn ServerContext, player: PlayerId) -> bool {
+    let mut excluded = false;
+    server.with_player(player, &mut |target| {
+        excluded = matches!(target.game_mode(), GameMode::Creative | GameMode::Spectator);
+    });
+    excluded
+}
+
+fn apply_weather_and_time(
+    server: &mut dyn ServerContext,
+    service: &SleepService,
+    world_name: &str,
+    world_id: &WorldId,
+) {
+    let config = service.config();
+    let smooth = config.smooth_night_skip;
+    let clear_weather = config.skip_weather;
     server.with_world(world_id, &mut |world| {
         let current = world.time().rem_euclid(24_000);
-        if current >= 12_000 {
+        if clear_weather {
+            world.set_weather(WeatherState::Clear {
+                duration_ticks: 12_000,
+            });
+        }
+        if current >= 12_000 && !smooth {
             world.set_time(1_000);
         }
     });
+    if smooth {
+        service.queue_night_transition(world_name);
+    }
+}
+
+fn send_progress(server: &mut dyn ServerContext, service: &SleepService, world: &str) {
+    let config = service.config();
+    if config.progress_display == "none" {
+        return;
+    }
+    let evaluation = service.evaluate(world);
+    let progress = if evaluation.required_players == 0 {
+        0.0
+    } else {
+        (evaluation.sleeping_players as f32 / evaluation.required_players as f32).clamp(0.0, 1.0)
+    };
+    let text = Component::text(format!(
+        "Sleep {}/{} ({}%)",
+        evaluation.sleeping_players,
+        evaluation.required_players,
+        (progress * 100.0).round() as i32
+    ));
+    let online = server.online_player_ids();
+    for player_id in online {
+        let mut in_world = false;
+        server.with_player(player_id, &mut |target| {
+            in_world = target.location().world.as_str().eq_ignore_ascii_case(world);
+        });
+        if !in_world {
+            continue;
+        }
+        if config.progress_display == "bossbar" {
+            if let Ok(bar) = BossBar::new(
+                text.clone(),
+                BossBarColor::Blue,
+                BossBarStyle::Progress,
+                if progress == 0.0 { 0.001 } else { progress },
+            ) {
+                server.feedback_mut().show_boss_bar(player_id, &bar);
+            }
+        } else {
+            server.feedback_mut().send_action_bar(player_id, &text);
+        }
+    }
+}
+
+fn record_rest_reset(server: &mut dyn ServerContext, player: PlayerId, now_ms: u64) {
+    if let Ok(key) = NamespacedKey::new("sunrise_sleep", "last_rest_reset") {
+        server.with_player(player, &mut |target| {
+            target.pdc_mut().set(
+                key.clone(),
+                sunrise_plugin_sdk::pdc::PdcValue::Long(i64::try_from(now_ms).unwrap_or(i64::MAX)),
+            );
+        });
+    }
 }
 
 fn handle_sleep_command(
@@ -626,15 +890,18 @@ fn handle_sleep_command(
         .unwrap_or_else(|| "world".to_owned());
     match subcommand {
         None | Some("sleep") => {
-            if let Err(err) = service.update_player(&world, player, true, false) {
+            let excluded = player_excluded(server, player);
+            if let Err(err) = service.update_player_state(&world, player, true, false, excluded) {
                 let message = format!("{SLEEP_PREFIX} {err}");
                 sink.send_message(&message);
                 return CommandResult::Error(message);
             }
-            if let Some(event) = service.try_skip(&world) {
+            send_progress(server, service, &world);
+            if let Some(event) = service.try_skip_at(&world, now_ms()) {
                 if let Ok(world_id) = WorldId::new(world.clone()) {
-                    skip_world_time(server, &world_id);
+                    apply_weather_and_time(server, service, &world, &world_id);
                 }
+                record_rest_reset(server, player, now_ms());
                 server.broadcast(&Component::text(event.message.clone()));
                 let message = format!(
                     "{SLEEP_PREFIX} Night skipped in {} ({}/{} sleeping).",
@@ -654,17 +921,20 @@ fn handle_sleep_command(
             CommandResult::Ok(Some(message))
         }
         Some("wake") => {
-            if let Err(err) = service.update_player(&world, player, false, false) {
+            let excluded = player_excluded(server, player);
+            if let Err(err) = service.update_player_state(&world, player, false, false, excluded) {
                 let message = format!("{SLEEP_PREFIX} {err}");
                 sink.send_message(&message);
                 return CommandResult::Error(message);
             }
+            send_progress(server, service, &world);
             let message = format!("{SLEEP_PREFIX} You are no longer sleeping.");
             sink.send_message(&message);
             CommandResult::Ok(Some(message))
         }
         Some("afk") => {
-            if let Err(err) = service.update_player(&world, player, false, true) {
+            let excluded = player_excluded(server, player);
+            if let Err(err) = service.update_player_state(&world, player, false, true, excluded) {
                 let message = format!("{SLEEP_PREFIX} {err}");
                 sink.send_message(&message);
                 return CommandResult::Error(message);
@@ -763,9 +1033,13 @@ fn register_events(ctx: &mut PluginContext<'_>, service: Arc<SleepService>) {
             return;
         }
         let world_name = world_id.as_str().to_owned();
-        let _ = interact_service.update_player(&world_name, event.player, true, false);
-        if let Some(skip) = interact_service.try_skip(&world_name) {
-            skip_world_time(server, &world_id);
+        let excluded = player_excluded(server, event.player);
+        let _ =
+            interact_service.update_player_state(&world_name, event.player, true, false, excluded);
+        send_progress(server, &interact_service, &world_name);
+        if let Some(skip) = interact_service.try_skip_at(&world_name, now_ms()) {
+            apply_weather_and_time(server, &interact_service, &world_name, &world_id);
+            record_rest_reset(server, event.player, now_ms());
             server.broadcast(&Component::text(skip.message));
         }
     });
@@ -782,11 +1056,39 @@ fn register_events(ctx: &mut PluginContext<'_>, service: Arc<SleepService>) {
     let join_service = Arc::clone(&service);
     ctx.subscribe::<PlayerJoinEvent>(EventPriority::Normal, move |event, server| {
         let mut world = None;
+        let mut excluded = false;
+        server.with_player(event.player, &mut |target| {
+            world = Some(target.location().world.as_str().to_owned());
+            excluded = matches!(target.game_mode(), GameMode::Creative | GameMode::Spectator);
+        });
+        if let Some(world) = world {
+            let _ = join_service.update_player_state(&world, event.player, false, false, excluded);
+        }
+    });
+    let mode_service = Arc::clone(&service);
+    ctx.subscribe::<PlayerGameModeChangeEvent>(EventPriority::Normal, move |event, server| {
+        let mut world = None;
         server.with_player(event.player, &mut |target| {
             world = Some(target.location().world.as_str().to_owned());
         });
         if let Some(world) = world {
-            let _ = join_service.update_player(&world, event.player, false, false);
+            let excluded = matches!(
+                event.new_game_mode,
+                GameMode::Creative | GameMode::Spectator
+            );
+            let _ = mode_service.update_player_state(&world, event.player, false, false, excluded);
+        }
+    });
+    let phantom_service = Arc::clone(&service);
+    ctx.subscribe::<CreatureSpawnEvent>(EventPriority::Normal, move |event, _server| {
+        if !phantom_service.config().prevent_phantoms {
+            return;
+        }
+        if event.entity_type.key() == "phantom" {
+            let world = event.location.world.as_str();
+            if !world.is_empty() && phantom_service.config().world_allowed(world) {
+                event.cancelled = true;
+            }
         }
     });
 }
@@ -842,12 +1144,44 @@ impl Plugin for SunriseSleepPlugin {
             }),
         )?;
         register_events(ctx, Arc::clone(&self.service));
+        let folia_owner = ctx.folia_owner();
+        let tick_service = Arc::clone(&self.service);
+        let task_id = ctx.server().global_scheduler_mut().run_at_fixed_rate(
+            &folia_owner,
+            1,
+            1,
+            Box::new(move |server, _handle| {
+                for world in tick_service.pending_transitions() {
+                    let Ok(world_id) = WorldId::new(world.clone()) else {
+                        tick_service.cancel_night_transition(&world);
+                        continue;
+                    };
+                    server.with_world(&world_id, &mut |world_view| {
+                        if let Some((next, _done)) =
+                            tick_service.step_night_transition(&world, world_view.time())
+                        {
+                            world_view.set_time(next);
+                        }
+                    });
+                }
+            }),
+        )?;
+        *self.task.lock().unwrap_or_else(PoisonError::into_inner) = Some(task_id);
         ctx.register_service(Arc::clone(&self.service))?;
         ctx.logger().info(PLUGIN_NAME, "enabled");
         Ok(())
     }
 
     fn on_disable(&mut self, ctx: &mut PluginContext<'_>) -> SdkResult<()> {
+        let task = self
+            .task
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(id) = task {
+            let owner = ctx.folia_owner();
+            let _ = ctx.server().global_scheduler_mut().cancel(&owner, id);
+        }
         let persist_result = {
             let store = ctx.config();
             self.service.persist_config(&store)
@@ -910,6 +1244,7 @@ mod tests {
             allowed_worlds: vec!["world".to_owned()],
             afk_excluded: true,
             broadcast_message: "night skipped in {world}".to_owned(),
+            ..SleepConfig::default()
         };
         ok(service.configure(config));
         ok(service.update_player("world", player(1), true, false));
@@ -930,6 +1265,7 @@ mod tests {
             allowed_worlds: vec!["world".to_owned()],
             afk_excluded: true,
             broadcast_message: "{sleeping}/{eligible} in {world} (need {required})".to_owned(),
+            ..SleepConfig::default()
         };
         let service = SleepService::with_config(config);
         for id in 1..=5 {
@@ -1004,6 +1340,7 @@ mod tests {
             allowed_worlds: vec!["world".to_owned()],
             afk_excluded: false,
             broadcast_message: "skip {world}".to_owned(),
+            ..SleepConfig::default()
         };
         ok(save_config(&store, &config));
         assert_eq!(ok(load_config(&store)), config);
@@ -1094,6 +1431,150 @@ mod tests {
         );
         assert!(manager.enable_plugin(PLUGIN_NAME, &mut host).is_ok());
         assert_eq!(manager.state(PLUGIN_NAME), Some(&PluginState::Enabled));
+        assert!(manager.disable_plugin(PLUGIN_NAME, &mut host).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn per_world_override_exclusion_and_smooth_steps() {
+        let service = SleepService::new();
+        let mut overrides = BTreeMap::new();
+        overrides.insert(
+            "world".to_owned(),
+            WorldSleepOverride {
+                percentage: Some(100),
+                afk_excluded: Some(true),
+                enabled: Some(true),
+            },
+        );
+        let config = SleepConfig {
+            percentage: 50,
+            allowed_worlds: vec!["world".to_owned()],
+            per_world: overrides,
+            smooth_night_skip: true,
+            night_step_ticks: 100,
+            ..SleepConfig::default()
+        };
+        ok(service.configure(config));
+        ok(service.update_player_state("world", player(1), true, false, false));
+        ok(service.update_player_state("world", player(2), false, false, true));
+        let evaluation = service.evaluate("world");
+        assert_eq!(evaluation.eligible_players, 1);
+        assert_eq!(evaluation.excluded_players, 1);
+        assert_eq!(evaluation.required_players, 1);
+        assert!(evaluation.skip_night);
+        let event = service.try_skip_at("world", 1_000);
+        assert!(event.is_some());
+        assert!(service.pending_transitions().contains(&"world".to_owned()));
+        assert_eq!(
+            service.step_night_transition("world", 13_000),
+            Some((13_100, false))
+        );
+        assert_eq!(
+            service.step_night_transition("world", 24_950),
+            Some((1_000, true))
+        );
+        assert!(service.pending_transitions().is_empty());
+        let mut invalid_display = SleepConfig {
+            progress_display: "toast".to_owned(),
+            ..SleepConfig::default()
+        };
+        assert_eq!(
+            service.configure(invalid_display.clone()),
+            Err(SleepError::InvalidDisplay)
+        );
+        invalid_display.progress_display = "actionbar".to_owned();
+        invalid_display.night_step_ticks = 0;
+        assert_eq!(
+            service.configure(invalid_display),
+            Err(SleepError::InvalidNightStep)
+        );
+    }
+
+    #[test]
+    fn instant_weather_skip_progress_feedback_and_phantom_guard() {
+        use sunrise_plugin_sdk::component::Component;
+        use sunrise_plugin_sdk::entity::SpawnReason;
+        use sunrise_plugin_sdk::events::entity::CreatureSpawnEvent;
+        use sunrise_plugin_sdk::feedback::FeedbackEvent;
+        use sunrise_plugin_sdk::identity::WorldId;
+        use sunrise_plugin_sdk::item::MaterialId;
+        use sunrise_plugin_sdk::pdc::NamespacedKey;
+        use sunrise_plugin_sdk::player::{MockPlayer, Player as _};
+        use sunrise_plugin_sdk::server::Server as _;
+        use sunrise_plugin_sdk::spatial::Location;
+        use sunrise_plugin_sdk::world::BlockState;
+
+        let dir =
+            std::env::temp_dir().join(format!("sunrise-sleep-progress-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        ok(std::fs::create_dir_all(&dir));
+        let world = ok(WorldId::new("world"));
+        let mut host = LiveServerHost::new();
+        host.server_mut().set_data_dir(dir.clone());
+        ok(host.server_mut().create_world(&world));
+        let player_id = PlayerId::new(71);
+        let mut mock = MockPlayer::new(
+            player_id,
+            "Sleeper",
+            Location::at(world.clone(), 0.0, 64.0, 0.0),
+        );
+        mock.set_game_mode(GameMode::Survival);
+        host.server_mut().add_player(mock);
+        let mut manager = PluginManager::new();
+        let plugin = SunriseSleepPlugin::new();
+        let service = plugin.service();
+        assert!(manager.register(Box::new(plugin)).is_ok());
+        assert!(manager.enable_plugin(PLUGIN_NAME, &mut host).is_ok());
+        ok(service.configure(SleepConfig {
+            percentage: 100,
+            allowed_worlds: vec!["world".to_owned()],
+            smooth_night_skip: false,
+            progress_display: "actionbar".to_owned(),
+            ..SleepConfig::default()
+        }));
+        ok(service.update_player_state("world", player_id, true, false, false));
+        let evaluation = service.evaluate("world");
+        assert!(evaluation.skip_night);
+        send_progress(&mut host, &service, "world");
+        assert!(host.feedback().events().iter().any(|event| matches!(
+            event,
+            FeedbackEvent::ActionBar { player, .. } if *player == player_id
+        )));
+        let event = service.try_skip_at("world", 5_000);
+        assert!(event.is_some());
+        assert_eq!(service.last_rest_reset(player_id), Some(5_000));
+        host.server_mut().with_world(&world, &mut |world_view| {
+            world_view.set_time(13_000);
+        });
+        apply_weather_and_time(&mut host, &service, "world", &world);
+        let mut time = 0i64;
+        let mut weather = WeatherState::Clear { duration_ticks: 0 };
+        host.server_mut().with_world(&world, &mut |world_view| {
+            time = world_view.time();
+            weather = world_view.weather();
+        });
+        assert_eq!(time, 1_000);
+        assert!(matches!(weather, WeatherState::Clear { .. }));
+
+        let mut spawn = CreatureSpawnEvent {
+            entity_id: sunrise_plugin_sdk::entity::EntityId(1),
+            entity_type: ok(NamespacedKey::minecraft("phantom")),
+            location: Location::at(world.clone(), 0.0, 100.0, 0.0),
+            spawn_reason: SpawnReason::Natural,
+            cancelled: false,
+        };
+        ok(sunrise_plugin_sdk::event::dispatch_event(
+            &mut host, &mut spawn,
+        ));
+        assert!(spawn.cancelled);
+        let _ = host.server_mut().with_world(&world, &mut |view| {
+            let _ = view.set_block(
+                sunrise_plugin_sdk::spatial::BlockPos::new(0, 64, 0),
+                BlockState::new(ok(MaterialId::minecraft("red_bed"))),
+            );
+        });
+        let _ = Component::text("progress");
         assert!(manager.disable_plugin(PLUGIN_NAME, &mut host).is_ok());
         let _ = std::fs::remove_dir_all(&dir);
     }

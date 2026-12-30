@@ -1,7 +1,7 @@
 id = "sunrise_rtp"
 name = "Sunrise RTP"
 version = "0.1.0"
-description = "Safe random teleport with configurable radius, world border, biome filters, cooldown, cost and /rtp"
+description = "Safe random teleport with per-world radius/center, Nether/End safe-Y scanning, block/biome/zone filters, cooldown groups, effects and /rtp."
 license = "PolyForm-Shield-1.0.0"
 api = "0.2"
 side = "server"

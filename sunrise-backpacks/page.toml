@@ -1,11 +1,11 @@
 name = "Sunrise Backpacks"
-summary = "Persistent permission-sized backpacks with item storage, slot limits, persistence and /bp."
+summary = "Persistent multi-page backpacks with live sync, blacklist, anti-dupe locks, keep-on-death permission and admin inspect/wipe."
 description = """
 Persistent permission-sized backpacks with item storage, slot limits, persistence and /bp.
 
 ## Features
 
-- Permission-driven tier sizes from 9 to 54 slots\n- Stacking item storage with transactional full and removal checks\n- Safe tier resizing that refuses to shrink below used slots\n- JSON persistence export and validated import round trip\n- /bp view, add, remove and clear commands plus admin panel snapshot JSON
+- Permission-driven tiers from 9 to 54 slots across multiple pages\n- Live inventory sync with click/close/quit/death flush and anti-dupe locks\n- Shulker/bundle and configurable blacklist protection\n- Keep-on-death permission and tier resize guards\n- JSON persistence export/import and admin inspect/wipe/maxpages/blacklist\n- /bp [page] open, view, add, remove and clear plus panel snapshot JSON
 
 ## Requirements
 

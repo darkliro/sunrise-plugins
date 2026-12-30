@@ -11,10 +11,13 @@ use sunrise_plugin_sdk::admin_panel::{PanelDescriptor, PanelWidget};
 use sunrise_plugin_sdk::command::{ArgSpec, CommandContext, CommandSpec};
 use sunrise_plugin_sdk::component::Component;
 use sunrise_plugin_sdk::config::{ConfigStore, ScopedConfigStore};
+use sunrise_plugin_sdk::environment::Environment;
 use sunrise_plugin_sdk::error::SdkResult;
 use sunrise_plugin_sdk::event::EventPriority;
 use sunrise_plugin_sdk::events::player::{PlayerMoveEvent, PlayerQuitEvent};
+use sunrise_plugin_sdk::feedback::{Particle, Sound, SoundCategory};
 use sunrise_plugin_sdk::identity::{PlayerId, WorldId};
+use sunrise_plugin_sdk::pdc::NamespacedKey;
 use sunrise_plugin_sdk::plugin::{ApiVersion, CommandResult, PluginMeta};
 use sunrise_plugin_sdk::prelude::{Plugin, PluginContext, ServerContext};
 use sunrise_plugin_sdk::spatial::{BlockPos, Location};
@@ -51,6 +54,58 @@ pub struct RtpConfig {
     pub blocked_biomes: Vec<String>,
     pub warmup_ms: u64,
     pub bypass_permission: String,
+    pub world_profiles: BTreeMap<String, WorldRtpSettings>,
+    pub blocked_blocks: Vec<String>,
+    pub protected_zones: Vec<ProtectedZone>,
+    pub cooldown_groups: BTreeMap<String, u64>,
+    pub teleport_sound: String,
+    pub teleport_particle: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WorldRtpSettings {
+    pub min_radius: Option<u32>,
+    pub max_radius: Option<u32>,
+    pub center_x: i32,
+    pub center_z: i32,
+    pub cooldown_group: String,
+}
+
+impl Default for WorldRtpSettings {
+    fn default() -> Self {
+        Self {
+            min_radius: None,
+            max_radius: None,
+            center_x: 0,
+            center_z: 0,
+            cooldown_group: "default".to_owned(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProtectedZone {
+    pub world: String,
+    pub min_x: i32,
+    pub max_x: i32,
+    pub min_z: i32,
+    pub max_z: i32,
+}
+
+impl ProtectedZone {
+    #[must_use]
+    pub fn contains(&self, x: i32, z: i32) -> bool {
+        x >= self.min_x.min(self.max_x)
+            && x <= self.min_x.max(self.max_x)
+            && z >= self.min_z.min(self.max_z)
+            && z <= self.min_z.max(self.max_z)
+    }
+}
+
+/// Soft protection hook implemented by WorldGuard / Claims adapters.
+pub trait ProtectionProvider: Send + Sync {
+    fn is_protected(&self, world: &str, x: i32, z: i32) -> bool;
 }
 
 impl Default for RtpConfig {
@@ -66,6 +121,12 @@ impl Default for RtpConfig {
             blocked_biomes: Vec::new(),
             warmup_ms: DEFAULT_WARMUP_MS,
             bypass_permission: "sunrise.rtp.bypass".to_owned(),
+            world_profiles: BTreeMap::new(),
+            blocked_blocks: Vec::new(),
+            protected_zones: Vec::new(),
+            cooldown_groups: BTreeMap::new(),
+            teleport_sound: "entity.enderman.teleport".to_owned(),
+            teleport_particle: "portal".to_owned(),
         }
     }
 }
@@ -108,7 +169,76 @@ impl RtpConfig {
         {
             return Err(RtpError::InvalidPermission);
         }
+        if self.blocked_blocks.iter().any(|block| {
+            block.trim().is_empty() || block.len() > 64 || block.chars().any(char::is_control)
+        }) {
+            return Err(RtpError::InvalidBlocks);
+        }
+        if self
+            .protected_zones
+            .iter()
+            .any(|zone| zone.world.trim().is_empty() || zone.world.len() > 64)
+        {
+            return Err(RtpError::InvalidZone);
+        }
+        for (world, profile) in &self.world_profiles {
+            if world.trim().is_empty() || world.len() > 64 {
+                return Err(RtpError::InvalidWorlds);
+            }
+            let min = profile.min_radius.unwrap_or(self.min_radius);
+            let max = profile.max_radius.unwrap_or(self.max_radius);
+            if min == 0 || max < min {
+                return Err(RtpError::InvalidRadius);
+            }
+            if profile.cooldown_group.trim().is_empty() || profile.cooldown_group.len() > 64 {
+                return Err(RtpError::InvalidCooldown);
+            }
+        }
+        for (group, cooldown) in &self.cooldown_groups {
+            if group.trim().is_empty() || group.len() > 64 || *cooldown == 0 {
+                return Err(RtpError::InvalidCooldown);
+            }
+        }
+        for key in [&self.teleport_sound, &self.teleport_particle] {
+            if key.trim().is_empty() || NamespacedKey::parse(key).is_err() {
+                return Err(RtpError::InvalidEffects);
+            }
+        }
         Ok(())
+    }
+
+    #[must_use]
+    pub fn world_settings(&self, world: &str) -> WorldRtpSettings {
+        let mut settings = self.world_profiles.get(world).cloned().unwrap_or_default();
+        settings.min_radius = Some(settings.min_radius.unwrap_or(self.min_radius));
+        settings.max_radius = Some(settings.max_radius.unwrap_or(self.max_radius));
+        settings
+    }
+
+    #[must_use]
+    pub fn cooldown_for_group(&self, group: &str) -> u64 {
+        self.cooldown_groups
+            .get(group)
+            .copied()
+            .unwrap_or(self.cooldown_ms)
+    }
+
+    #[must_use]
+    pub fn in_protected_zone(&self, world: &str, x: i32, z: i32) -> bool {
+        self.protected_zones
+            .iter()
+            .any(|zone| zone.world.eq_ignore_ascii_case(world) && zone.contains(x, z))
+    }
+
+    #[must_use]
+    pub fn block_blocked(&self, block_key: &str) -> bool {
+        let short = block_key.rsplit_once(':').map_or(block_key, |(_, key)| key);
+        self.blocked_blocks.iter().any(|blocked| {
+            let blocked_short = blocked
+                .rsplit_once(':')
+                .map_or(blocked.as_str(), |(_, key)| key);
+            blocked.eq_ignore_ascii_case(block_key) || blocked_short.eq_ignore_ascii_case(short)
+        })
     }
 
     #[must_use]
@@ -159,6 +289,10 @@ pub enum RtpError {
     InvalidBiomes,
     InvalidWarmup,
     InvalidPermission,
+    InvalidBlocks,
+    InvalidZone,
+    InvalidCooldown,
+    InvalidEffects,
     WorldNotAllowed,
     OnCooldown,
     InsufficientFunds,
@@ -179,6 +313,10 @@ impl fmt::Display for RtpError {
             Self::InvalidBiomes => f.write_str("blocked biome names must be non-empty and short"),
             Self::InvalidWarmup => f.write_str("warmup must be at most 60000ms"),
             Self::InvalidPermission => f.write_str("bypass permission must be 1-128 characters"),
+            Self::InvalidBlocks => f.write_str("blocked block names must be non-empty and short"),
+            Self::InvalidZone => f.write_str("protected zones need a valid world name"),
+            Self::InvalidCooldown => f.write_str("cooldown groups need a name and positive ms"),
+            Self::InvalidEffects => f.write_str("teleport particle and sound must be valid keys"),
             Self::WorldNotAllowed => f.write_str("random teleport is not allowed in that world"),
             Self::OnCooldown => f.write_str("random teleport is still on cooldown"),
             Self::InsufficientFunds => f.write_str("not enough funds for random teleport"),
@@ -207,6 +345,7 @@ struct RtpState {
     config: RtpConfig,
     seed: u64,
     last_use: BTreeMap<PlayerId, u64>,
+    group_last_use: BTreeMap<PlayerId, BTreeMap<String, u64>>,
     balances: BTreeMap<PlayerId, u64>,
     warmups: BTreeMap<PlayerId, u64>,
     total_teleports: u64,
@@ -227,6 +366,8 @@ struct StoredState {
     #[serde(default)]
     last_use: BTreeMap<PlayerId, u64>,
     #[serde(default)]
+    group_last_use: BTreeMap<PlayerId, BTreeMap<String, u64>>,
+    #[serde(default)]
     balances: BTreeMap<PlayerId, u64>,
     #[serde(default)]
     total_teleports: u64,
@@ -244,6 +385,7 @@ struct StoredState {
 
 pub struct RtpService {
     state: Mutex<RtpState>,
+    protection: Mutex<Option<Arc<dyn ProtectionProvider>>>,
     data_dir: Mutex<Option<PathBuf>>,
     write_lock: Arc<Mutex<()>>,
     last_written_revision: Arc<Mutex<u64>>,
@@ -270,6 +412,7 @@ impl RtpService {
                 config,
                 seed,
                 last_use: BTreeMap::new(),
+                group_last_use: BTreeMap::new(),
                 balances: BTreeMap::new(),
                 warmups: BTreeMap::new(),
                 total_teleports: 0,
@@ -280,6 +423,7 @@ impl RtpService {
                 vault_failures: 0,
                 revision: 0,
             }),
+            protection: Mutex::new(None),
             data_dir: Mutex::new(None),
             write_lock: Arc::new(Mutex::new(())),
             last_written_revision: Arc::new(Mutex::new(0)),
@@ -294,6 +438,20 @@ impl RtpService {
         *self.data_dir.lock().unwrap_or_else(PoisonError::into_inner) = Some(dir);
     }
 
+    pub fn set_protection_provider(&self, provider: Arc<dyn ProtectionProvider>) {
+        *self
+            .protection
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(provider);
+    }
+
+    pub fn clear_protection_provider(&self) {
+        *self
+            .protection
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
     fn state_snapshot(&self) -> Option<(PathBuf, u64, StoredState)> {
         let dir = self
             .data_dir
@@ -305,6 +463,7 @@ impl RtpService {
             version: STATE_VERSION,
             seed: state.seed,
             last_use: state.last_use.clone(),
+            group_last_use: state.group_last_use.clone(),
             balances: state.balances.clone(),
             total_teleports: state.total_teleports,
             total_spent: state.total_spent,
@@ -336,6 +495,7 @@ impl RtpService {
         let mut state = self.lock();
         state.seed = stored.seed;
         state.last_use = stored.last_use;
+        state.group_last_use = stored.group_last_use;
         state.balances = stored.balances;
         state.total_teleports = stored.total_teleports;
         state.total_spent = stored.total_spent;
@@ -475,6 +635,21 @@ impl RtpService {
         }
     }
 
+    #[must_use]
+    pub fn cooldown_remaining_ms_for(&self, player: PlayerId, world: &str, now_ms: u64) -> u64 {
+        let state = self.lock();
+        let settings = state.config.world_settings(world);
+        let cooldown = state.config.cooldown_for_group(&settings.cooldown_group);
+        let Some(last) = state
+            .group_last_use
+            .get(&player)
+            .and_then(|groups| groups.get(&settings.cooldown_group))
+        else {
+            return 0;
+        };
+        last.saturating_add(cooldown).saturating_sub(now_ms)
+    }
+
     fn check_world_and_cooldown(
         state: &mut RtpState,
         config: &RtpConfig,
@@ -485,10 +660,13 @@ impl RtpService {
         if !config.world_allowed(world) {
             return Err(RtpError::WorldNotAllowed);
         }
+        let settings = config.world_settings(world);
+        let cooldown = config.cooldown_for_group(&settings.cooldown_group);
         let on_cooldown = state
-            .last_use
+            .group_last_use
             .get(&player)
-            .is_some_and(|last| now_ms < last.saturating_add(config.cooldown_ms));
+            .and_then(|groups| groups.get(&settings.cooldown_group))
+            .is_some_and(|last| now_ms < last.saturating_add(cooldown));
         if on_cooldown {
             state.cooldown_rejections = state.cooldown_rejections.saturating_add(1);
             state.revision = state.revision.saturating_add(1);
@@ -500,18 +678,36 @@ impl RtpService {
     fn sample_locked<F>(
         state: &mut RtpState,
         config: &RtpConfig,
+        world: &str,
+        provider: Option<&Arc<dyn ProtectionProvider>>,
         mut sample: F,
     ) -> Result<(i32, i32, i32, String, u32), RtpError>
     where
         F: FnMut(i32, i32) -> Option<(i32, String)>,
     {
-        let span = u64::from(config.max_radius - config.min_radius + 1);
+        let settings = config.world_settings(world);
+        let min_radius = settings.min_radius.unwrap_or(config.min_radius);
+        let max_radius = settings
+            .max_radius
+            .unwrap_or(config.max_radius)
+            .max(min_radius);
+        let span = u64::from(max_radius - min_radius + 1);
         for attempt in 1..=config.max_attempts {
-            let radius = config.min_radius + (splitmix64(&mut state.seed) % span) as u32;
+            let radius = min_radius + (splitmix64(&mut state.seed) % span) as u32;
             let angle =
                 (splitmix64(&mut state.seed) % 65_536) as f64 / 65_536.0 * std::f64::consts::TAU;
-            let x = (angle.cos() * f64::from(radius)).round() as i32;
-            let z = (angle.sin() * f64::from(radius)).round() as i32;
+            let x = settings
+                .center_x
+                .saturating_add((angle.cos() * f64::from(radius)).round() as i32);
+            let z = settings
+                .center_z
+                .saturating_add((angle.sin() * f64::from(radius)).round() as i32);
+            if config.in_protected_zone(world, x, z) {
+                continue;
+            }
+            if provider.is_some_and(|provider| provider.is_protected(world, x, z)) {
+                continue;
+            }
             let Some((y, biome)) = sample(x, z) else {
                 continue;
             };
@@ -543,10 +739,22 @@ impl RtpService {
         if state.balances.get(&player).copied().unwrap_or(0) < config.cost {
             return Err(RtpError::InsufficientFunds);
         }
-        let (x, y, z, biome, attempts) = Self::sample_locked(&mut state, &config, &mut sample)?;
+        let provider = self
+            .protection
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let (x, y, z, biome, attempts) =
+            Self::sample_locked(&mut state, &config, world, provider.as_ref(), &mut sample)?;
         let balance = state.balances.entry(player).or_insert(0);
         *balance = balance.saturating_sub(config.cost);
         state.last_use.insert(player, now_ms);
+        let group = config.world_settings(world).cooldown_group;
+        state
+            .group_last_use
+            .entry(player)
+            .or_default()
+            .insert(group, now_ms);
         state.warmups.remove(&player);
         state.total_teleports = state.total_teleports.saturating_add(1);
         state.total_spent = state.total_spent.saturating_add(config.cost);
@@ -581,11 +789,23 @@ impl RtpService {
         let mut state = self.lock();
         let config = state.config.clone();
         Self::check_world_and_cooldown(&mut state, &config, player, world, now_ms)?;
-        let (x, y, z, biome, attempts) = Self::sample_locked(&mut state, &config, &mut sample)?;
+        let provider = self
+            .protection
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let (x, y, z, biome, attempts) =
+            Self::sample_locked(&mut state, &config, world, provider.as_ref(), &mut sample)?;
         if config.cost > 0 && !pay(config.cost) {
             return Err(RtpError::InsufficientFunds);
         }
         state.last_use.insert(player, now_ms);
+        let group = config.world_settings(world).cooldown_group;
+        state
+            .group_last_use
+            .entry(player)
+            .or_default()
+            .insert(group, now_ms);
         state.warmups.remove(&player);
         state.total_teleports = state.total_teleports.saturating_add(1);
         state.total_spent = state.total_spent.saturating_add(config.cost);
@@ -630,27 +850,62 @@ impl RtpService {
     }
 
     pub fn safe_y_at(world: &dyn World, x: i32, z: i32) -> Option<(i32, String)> {
-        let top = world.highest_block_y(x, z);
-        let solid = world.get_block(BlockPos::new(x, top, z));
-        let solid_key = solid.material.key().key().to_owned();
-        if solid_key == "air"
-            || solid_key.contains("water")
-            || solid_key.contains("lava")
-            || solid_key.contains("fire")
-            || solid_key.contains("powder_snow")
-            || solid_key.contains("leaves")
-        {
-            return None;
+        Self::safe_y_at_with_blocks(world, x, z, &[])
+    }
+
+    pub fn safe_y_at_with_blocks(
+        world: &dyn World,
+        x: i32,
+        z: i32,
+        blocked_blocks: &[String],
+    ) -> Option<(i32, String)> {
+        let blocked = |material: &str| -> bool {
+            let short = material.rsplit_once(':').map_or(material, |(_, key)| key);
+            blocked_blocks.iter().any(|entry| {
+                let entry_short = entry
+                    .rsplit_once(':')
+                    .map_or(entry.as_str(), |(_, key)| key);
+                entry.eq_ignore_ascii_case(material) || entry_short.eq_ignore_ascii_case(short)
+            })
+        };
+        let unsafe_floor = |key: &str| -> bool {
+            key == "air"
+                || key.contains("water")
+                || key.contains("lava")
+                || key.contains("fire")
+                || key.contains("powder_snow")
+                || key.contains("leaves")
+                || key.contains("bedrock")
+                || key.contains("magma")
+                || key.contains("cactus")
+        };
+        let passable = |key: &str| -> bool {
+            key == "air" || key == "cave_air" || key == "void_air" || key == "short_grass"
+        };
+        let environment = world.environment();
+        let candidates: Box<dyn Iterator<Item = i32>> = match environment {
+            Environment::Normal => Box::new(std::iter::once(world.highest_block_y(x, z))),
+            Environment::Nether => Box::new((5..=120).rev()),
+            Environment::TheEnd => Box::new((1..=120).rev()),
+            _ => Box::new(std::iter::once(world.highest_block_y(x, z))),
+        };
+        for floor_y in candidates {
+            let floor = world.get_block(BlockPos::new(x, floor_y, z));
+            let floor_key = floor.material.key().key().to_owned();
+            if unsafe_floor(&floor_key) || blocked(&floor_key) {
+                continue;
+            }
+            let feet = world.get_block(BlockPos::new(x, floor_y + 1, z));
+            let head = world.get_block(BlockPos::new(x, floor_y + 2, z));
+            let feet_key = feet.material.key().key().to_owned();
+            let head_key = head.material.key().key().to_owned();
+            if !passable(&feet_key) || !passable(&head_key) {
+                continue;
+            }
+            let biome = world.biome(BlockPos::new(x, floor_y + 1, z)).to_string();
+            return Some((floor_y + 1, biome));
         }
-        let feet = world.get_block(BlockPos::new(x, top + 1, z));
-        let head = world.get_block(BlockPos::new(x, top + 2, z));
-        let feet_key = feet.material.key().key().to_owned();
-        let head_key = head.material.key().key().to_owned();
-        if feet_key != "air" || head_key != "air" {
-            return None;
-        }
-        let biome = world.biome(BlockPos::new(x, top + 1, z)).to_string();
-        Some((top + 1, biome))
+        None
     }
 
     #[must_use]
@@ -857,7 +1112,11 @@ fn handle_rtp_command(
         return CommandResult::Error(message);
     };
     let provider = server.services().get::<Arc<dyn EconomyProvider>>();
+    if let Some(protection) = server.services().get::<Arc<dyn ProtectionProvider>>() {
+        service.set_protection_provider((*protection).clone());
+    }
     let cost = config.cost;
+    let blocked_blocks = config.blocked_blocks.clone();
     let mut outcome: Option<Result<RtpResult, RtpError>> = None;
     let found = server.with_world(&world_id, &mut |world_view| {
         let border = *world_view.world_border();
@@ -865,7 +1124,7 @@ fn handle_rtp_command(
             if !border.is_inside(f64::from(x), f64::from(z)) {
                 return None;
             }
-            RtpService::safe_y_at(world_view, x, z)
+            RtpService::safe_y_at_with_blocks(world_view, x, z, &blocked_blocks)
         };
         outcome = Some(match provider.as_ref() {
             Some(economy) => service.teleport_safe_paid(player, &world, now, sampler, |amount| {
@@ -893,7 +1152,7 @@ fn handle_rtp_command(
         Ok(result) => {
             let mut teleported = false;
             let dest = Location::at(
-                world_id,
+                world_id.clone(),
                 f64::from(result.x),
                 f64::from(result.y),
                 f64::from(result.z),
@@ -917,6 +1176,23 @@ fn handle_rtp_command(
                 } else {
                     service.record_vault_outcome(false, 0);
                 }
+            }
+            let destination = Location::at(
+                world_id.clone(),
+                f64::from(result.x),
+                f64::from(result.y),
+                f64::from(result.z),
+            );
+            if let Ok(sound_key) = NamespacedKey::parse(&config.teleport_sound)
+                && let Ok(sound) = Sound::new(sound_key, SoundCategory::Players, 0.8, 1.0)
+            {
+                server.feedback_mut().play_sound(player, &sound);
+            }
+            if let Ok(particle_key) = NamespacedKey::parse(&config.teleport_particle) {
+                let particle = Particle::new(particle_key, 24, 0.4, 0.6, 0.4, 0.05);
+                server
+                    .feedback_mut()
+                    .spawn_particle(&destination, &particle);
             }
             let message = format!(
                 "{RTP_PREFIX} Teleported to {} ({}, {}, {}) in {} for {} coins.",
@@ -966,15 +1242,18 @@ fn handle_rtp_admin_command(
             }
         }
         Some("status") | None => {
+            let config = service.config();
             let snapshot = service.panel_snapshot();
             let message = format!(
-                "{RTP_PREFIX} radius={}-{} teleports={} spent={} vault_paid={} vault_failures={}",
+                "{RTP_PREFIX} radius={}-{} teleports={} spent={} vault_paid={} vault_failures={} zones={} blocks={}",
                 snapshot.min_radius,
                 snapshot.max_radius,
                 snapshot.total_teleports,
                 snapshot.total_spent,
                 snapshot.vault_paid,
-                snapshot.vault_failures
+                snapshot.vault_failures,
+                config.protected_zones.len(),
+                config.blocked_blocks.len()
             );
             sink.send_message(&message);
             CommandResult::Ok(Some(message))
@@ -1275,5 +1554,128 @@ mod tests {
         assert_eq!(manager.state(PLUGIN_NAME), Some(&PluginState::Enabled));
         assert!(manager.disable_plugin(PLUGIN_NAME, &mut host).is_ok());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn per_world_center_groups_protection_and_effects_config() {
+        use std::sync::Arc;
+        struct AlwaysProtected;
+        impl ProtectionProvider for AlwaysProtected {
+            fn is_protected(&self, _world: &str, _x: i32, _z: i32) -> bool {
+                true
+            }
+        }
+        let mut profiles = BTreeMap::new();
+        profiles.insert(
+            "world_nether".to_owned(),
+            WorldRtpSettings {
+                min_radius: Some(50),
+                max_radius: Some(50),
+                center_x: 1_000,
+                center_z: -500,
+                cooldown_group: "nether".to_owned(),
+            },
+        );
+        let mut groups = BTreeMap::new();
+        groups.insert("nether".to_owned(), 2_000);
+        let config = RtpConfig {
+            cost: 0,
+            warmup_ms: 0,
+            allowed_worlds: vec!["world_nether".to_owned()],
+            world_profiles: profiles,
+            cooldown_groups: groups,
+            protected_zones: vec![ProtectedZone {
+                world: "world_nether".to_owned(),
+                min_x: 500,
+                max_x: 510,
+                min_z: 0,
+                max_z: 10,
+            }],
+            blocked_blocks: vec!["bedrock".to_owned()],
+            ..RtpConfig::default()
+        };
+        ok(config.validate());
+        let service = RtpService::with_seed(config.clone(), 99);
+        let player = PlayerId::new(3);
+        let result = ok(service.teleport_simple(player, "world_nether", "nether_wastes", 100));
+        assert!((result.x - 1_000).abs() <= 50);
+        assert!((result.z + 500).abs() <= 50);
+        assert_eq!(
+            service.cooldown_remaining_ms_for(player, "world_nether", 600),
+            1_500
+        );
+        assert_eq!(
+            service.teleport_simple(player, "world_nether", "nether_wastes", 1_000),
+            Err(RtpError::OnCooldown)
+        );
+        assert!(config.block_blocked("minecraft:bedrock"));
+        assert!(!config.block_blocked("minecraft:stone"));
+        assert!(config.in_protected_zone("world_nether", 505, 5));
+
+        let mut protected = config;
+        protected.cooldown_ms = 0;
+        protected.blocked_blocks.clear();
+        protected.protected_zones = vec![ProtectedZone {
+            world: "world_nether".to_owned(),
+            min_x: -100_000,
+            max_x: 100_000,
+            min_z: -100_000,
+            max_z: 100_000,
+        }];
+        structured_protected_check(&protected);
+        protected.protected_zones.clear();
+        let service2 = RtpService::with_seed(protected, 5);
+        service2.set_protection_provider(Arc::new(AlwaysProtected));
+        assert_eq!(
+            service2.teleport_simple(PlayerId::new(4), "world_nether", "nether_wastes", 0),
+            Err(RtpError::NoSafeLocation)
+        );
+    }
+
+    fn structured_protected_check(config: &RtpConfig) {
+        let service = RtpService::with_seed(config.clone(), 77);
+        assert_eq!(
+            service.teleport_simple(PlayerId::new(5), "world_nether", "nether_wastes", 0),
+            Err(RtpError::NoSafeLocation)
+        );
+    }
+
+    #[test]
+    fn environment_safe_y_algorithms_for_nether_and_end() {
+        use sunrise_plugin_sdk::item::MaterialId;
+        use sunrise_plugin_sdk::pdc::NamespacedKey;
+        use sunrise_plugin_sdk::world::{MockWorld, World};
+        let id = ok(WorldId::new("world_nether"));
+        let mut world = MockWorld::new(id);
+        world.set_environment(Environment::Nether);
+        let stone =
+            sunrise_plugin_sdk::world::BlockState::new(ok(MaterialId::minecraft("netherrack")));
+        ok(world.set_block(BlockPos::new(1, 40, 1), stone));
+        world.set_biome(
+            BlockPos::new(1, 41, 1),
+            ok(NamespacedKey::minecraft("nether_wastes")),
+        );
+        let (y, biome) =
+            match RtpService::safe_y_at_with_blocks(&world, 1, 1, &["bedrock".to_owned()]) {
+                Some(value) => value,
+                None => panic!("expected safe nether y"),
+            };
+        assert_eq!(y, 41);
+        assert!(biome.contains("nether_wastes"));
+
+        let end_id = ok(WorldId::new("world_the_end"));
+        let mut end = MockWorld::new(end_id);
+        end.set_environment(Environment::TheEnd);
+        let end_stone =
+            sunrise_plugin_sdk::world::BlockState::new(ok(MaterialId::minecraft("end_stone")));
+        ok(end.set_block(BlockPos::new(2, 60, 2), end_stone));
+        end.set_biome(
+            BlockPos::new(2, 61, 2),
+            ok(NamespacedKey::minecraft("the_end")),
+        );
+        assert_eq!(
+            RtpService::safe_y_at_with_blocks(&end, 2, 2, &[]).map(|(y, _)| y),
+            Some(61)
+        );
     }
 }

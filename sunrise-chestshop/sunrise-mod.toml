@@ -1,7 +1,7 @@
 id = "sunrise_chestshop"
 name = "Sunrise ChestShop"
 version = "0.1.0"
-description = "Player-to-player chest shops with prices, stock, owner protection, tax and /shop"
+description = "Player-to-player chest shops with buy/sell prices, stock tracking, owner protection, double-chest/hopper protection, admin shops, tax/commission, notifications and PAPI stats."
 license = "PolyForm-Shield-1.0.0"
 api = "0.2"
 side = "server"

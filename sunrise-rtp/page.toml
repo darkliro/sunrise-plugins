@@ -1,11 +1,11 @@
 name = "Sunrise RTP"
-summary = "Safe random teleport with configurable radius, world border and biome filters, cooldown, cost and /rtp."
+summary = "Safe random teleport with per-world radius/center, Nether/End safe-Y scanning, block/biome/zone filters, cooldown groups, effects and /rtp."
 description = """
 Safe random teleport with configurable radius, world border and biome filters, cooldown, cost and /rtp.
 
 ## Features
 
-- Configurable minimum and maximum radius inside the world border\n- Allowed-world list and blocked-biome filtering with bounded retries\n- Per-player cooldown and configurable cost with balance tracking\n- /rtp command and admin panel snapshot JSON with zero secrets
+- Per-world radius and center profiles with bounded retries\n- Nether and End safe-Y scanning plus blocked block/biome filters\n- Protected zone config and pluggable WorldGuard/Claims provider hook\n- Per-group cooldowns, warmup, Vault cost tracking and balance\n- Teleport sound/particle feedback and admin panel snapshot JSON
 
 ## Requirements
 

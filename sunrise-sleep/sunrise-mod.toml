@@ -1,7 +1,7 @@
 id = "sunrise_sleep"
 name = "Sunrise Sleep"
 version = "0.1.0"
-description = "Configurable sleep percentage with world filtering, AFK exclusion, broadcast messages and night skip"
+description = "Configurable sleep percentage with per-world overrides, smooth night acceleration, weather skip, creative/spectator exclusion and progress feedback."
 license = "PolyForm-Shield-1.0.0"
 api = "0.2"
 side = "server"

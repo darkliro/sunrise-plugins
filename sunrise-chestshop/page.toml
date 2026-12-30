@@ -1,11 +1,11 @@
 name = "Sunrise ChestShop"
-summary = "Player-to-player chest shops with buy/sell prices, stock tracking, owner protection, tax and /shop."
+summary = "Player-to-player chest shops with buy/sell prices, stock tracking, owner protection, double-chest/hopper protection, admin shops, tax/commission, notifications and PAPI stats."
 description = """
 Player-to-player chest shops with buy/sell prices, stock tracking, owner protection, tax and /shop.
 
 ## Features
 
-- Buy and sell prices with stock tracking up to 576 items\n- Owner-only restock, withdraw and removal protection\n- Configurable sales tax withheld from every trade\n- /shop list, info, buy, sell, create, restock, withdraw and remove\n- Admin panel snapshot JSON with zero secrets
+- Buy and sell prices with stock tracking up to 576 items\n- Owner-only restock, withdraw and removal protection\n- Double-chest and hopper anti-theft protection\n- Admin shops, configurable tax and commission withholding\n- Online and offline sale/out-of-stock notifications\n- PAPI placeholders \`%chestshop_*%\` for shop and transaction stats\n- /shop and /shopadmin commands with panel snapshot JSON
 
 ## Requirements
 
