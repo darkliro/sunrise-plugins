@@ -107,6 +107,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "sunrise-backpacks"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sunrise-plugin-sdk",
+]
+
+[[package]]
+name = "sunrise-chestshop"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sunrise-plugin-sdk",
+]
+
+[[package]]
 name = "sunrise-clans"
 version = "0.1.0"
 dependencies = [
@@ -136,6 +154,15 @@ dependencies = [
 
 [[package]]
 name = "sunrise-friends"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sunrise-plugin-sdk",
+]
+
+[[package]]
+name = "sunrise-graves"
 version = "0.1.0"
 dependencies = [
  "serde",
@@ -179,7 +206,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "sunrise-rtp"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sunrise-plugin-sdk",
+]
+
+[[package]]
 name = "sunrise-skills"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sunrise-plugin-sdk",
+]
+
+[[package]]
+name = "sunrise-sleep"
 version = "0.1.0"
 dependencies = [
  "serde",

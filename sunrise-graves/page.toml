@@ -1,0 +1,23 @@
+name = "Sunrise Graves"
+summary = "Secure death graves with expiry timer, owner or unlock-key access, item recovery and /grave."
+description = """
+Secure death graves with expiry timer, owner or unlock-key access, item recovery and /grave.
+
+## Features
+
+- Graves store item stacks and merge duplicate entries safely\n- Expiry timer with automatic purge and expired tracking\n- Owner access or one-time unlock key for trusted players\n- /grave list, info and recover commands\n- Admin panel snapshot JSON that never exposes unlock keys
+
+## Requirements
+
+- Sunrise server with Plugin SDK 8.2 (API 0.2)
+"""
+authors = ["darkliro"]
+license = "PolyForm-Shield-1.0.0"
+homepage = "https://github.com/darkliro/sunrise-plugins"
+issues = "https://github.com/darkliro/sunrise-plugins/issues"
+icon = "icon.png"
+categories = ["gameplay", "rpg"]
+
+[[screenshots]]
+path = "page/overview.png"
+caption = "Sunrise Graves overview"

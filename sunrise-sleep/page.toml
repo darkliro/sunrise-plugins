@@ -1,0 +1,23 @@
+name = "Sunrise Sleep"
+summary = "Configurable night-skip percentage with world filtering, AFK exclusion, broadcast messages and /sleep."
+description = """
+Configurable night-skip percentage with world filtering, AFK exclusion, broadcast messages and /sleep.
+
+## Features
+
+- Configurable sleeping percentage from 1 to 100 percent\n- Allowed-world filtering with wildcard support\n- AFK players excluded from sleep counts when enabled\n- Once-per-night skip guard with broadcast message templating\n- /sleep sleep, wake, afk and status commands plus admin panel snapshot JSON
+
+## Requirements
+
+- Sunrise server with Plugin SDK 8.2 (API 0.2)
+"""
+authors = ["darkliro"]
+license = "PolyForm-Shield-1.0.0"
+homepage = "https://github.com/darkliro/sunrise-plugins"
+issues = "https://github.com/darkliro/sunrise-plugins/issues"
+icon = "icon.png"
+categories = ["gameplay", "management"]
+
+[[screenshots]]
+path = "page/overview.png"
+caption = "Sunrise Sleep overview"

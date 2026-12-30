@@ -1,0 +1,23 @@
+name = "Sunrise RTP"
+summary = "Safe random teleport with configurable radius, world border and biome filters, cooldown, cost and /rtp."
+description = """
+Safe random teleport with configurable radius, world border and biome filters, cooldown, cost and /rtp.
+
+## Features
+
+- Configurable minimum and maximum radius inside the world border\n- Allowed-world list and blocked-biome filtering with bounded retries\n- Per-player cooldown and configurable cost with balance tracking\n- /rtp command and admin panel snapshot JSON with zero secrets
+
+## Requirements
+
+- Sunrise server with Plugin SDK 8.2 (API 0.2)
+"""
+authors = ["darkliro"]
+license = "PolyForm-Shield-1.0.0"
+homepage = "https://github.com/darkliro/sunrise-plugins"
+issues = "https://github.com/darkliro/sunrise-plugins/issues"
+icon = "icon.png"
+categories = ["gameplay", "rpg"]
+
+[[screenshots]]
+path = "page/overview.png"
+caption = "Sunrise RTP overview"
